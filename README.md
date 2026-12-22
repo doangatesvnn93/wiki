@@ -49,6 +49,8 @@ tài liệu -> đoạn -> phân trang -> viết trang -> kiểm tra -> xuất b�
 
 Tải lại file cùng tên là cập nhật: chỉ trang có đoạn thay đổi mới được viết lại. Trang BA đã sửa tay không bị ghi đè. Build bị ngắt sẽ chạy tiếp từ chỗ dừng.
 
+Luồng dựng wiki (`app/harness.py`) và hỏi đáp (`app/qa.py`) là đồ thị LangGraph; Claude được gọi qua LangChain (`app/llm.py`).
+
 Chạy từ dòng lệnh:
 
 ```bash
@@ -66,7 +68,7 @@ Token này quyết định trang nào lấy được, và nội dung lấy về 
 
 ## Dữ liệu đi đâu
 
-File, wiki và câu hỏi nằm trong `DATA_DIR` (volume `wiki-data`). Nội dung tài liệu và câu hỏi được gửi tới Claude API khi dựng wiki và trả lời. Model mặc định `claude-opus-5-6` yêu cầu Anthropic lưu dữ liệu 30 ngày; tổ chức cần zero data retention đặt `CLAUDE_MODEL=claude-opus-5-5`. Hãy xác nhận với bộ phận bảo mật trước khi tải tài liệu nội bộ lên.
+File, wiki và câu hỏi nằm trong `DATA_DIR` (volume `wiki-data`). Nội dung tài liệu và câu hỏi được gửi tới Claude API khi dựng wiki và trả lời. Model mặc định `claude-opus-5-6` yêu cầu Anthropic lưu dữ liệu 30 ngày; tổ chức cần zero data retention đặt `CLAUDE_MODEL=claude-opus-5-5`. LangSmith tắt theo mặc định; đặt `LANGSMITH_TRACING=true` sẽ gửi cả nội dung tài liệu tới LangSmith. Hãy xác nhận với bộ phận bảo mật trước khi tải tài liệu nội bộ lên.
 
 ## Giới hạn hiện tại
 
@@ -81,4 +83,13 @@ File, wiki và câu hỏi nằm trong `DATA_DIR` (volume `wiki-data`). Nội dun
 pytest
 ```
 
+Xem giao diện với dữ liệu mẫu, không cần API key: `python -m tests.dev_server`.
+
 Test dùng LLM giả và máy chủ giả, không cần API key. Test PDF cần font DejaVu (`fonts-dejavu-core`).
+
+## Phát triển với Claude Code
+
+`CLAUDE.md` có bản đồ code và các quy tắc của dự án. Trong `.claude/`:
+
+- Subagent: `harness-reviewer` (review phần AI), `parser-tester` (so tài liệu gốc với bản đọc được), `ui-tester` (thử giao diện).
+- Skill: `/run-portal`, `/add-source`, `/debug-build`.

@@ -4,10 +4,13 @@ Mỗi bước lưu kết quả vào DB ngay khi xong, nên chạy lại sẽ ti�
 Chỉ những trang có nguồn thay đổi mới được viết lại.
 """
 import json
+import operator
 from collections.abc import Callable
-from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
+from typing import Annotated, TypedDict
 
+from langgraph.graph import END, START, StateGraph
+from langgraph.types import Send
 from pydantic import BaseModel, ConfigDict
 
 from .config import Settings
@@ -82,6 +85,28 @@ class Report:
     failed: int = 0
 
 
+class BuildState(TypedDict, total=False):
+    batches: list[list]        # các lô đoạn chưa phân trang
+    batch: int                 # lô đang xử lý
+    left: list                 # đoạn model bỏ sót ở lần hỏi gần nhất
+    retried: bool
+    uncovered: int
+    removed: int
+    todo: list[dict]           # trang cần viết lại
+    results: Annotated[list[dict], operator.add]  # gộp từ các nhánh viết chạy song song
+
+
+class PageState(TypedDict, total=False):
+    page: dict
+    prompt: str
+    sources: dict[int, str]
+    slugs: set[str]
+    body: str
+    issues: list[str]
+    draft: str                 # bản sửa, chưa chắc tốt hơn bản trước
+    repaired: bool
+
+
 def _render(chunks) -> str:
     # Chặn nội dung tài liệu tự đóng thẻ bao quanh nó.
     def safe(text):
@@ -91,25 +116,65 @@ def _render(chunks) -> str:
 
 
 class WikiBuilder:
+    """Hai đồ thị LangGraph.
+
+    build: load -> plan (lặp theo lô, hỏi lại đoạn bị sót) -> clean -> page (mỗi trang một nhánh song song)
+    page:  write -> check -> [repair -> check] -> save
+    """
+
     def __init__(self, db: Database, llm: LLM, settings: Settings, log: Callable[[str], None] = print):
         self.db, self.llm, self.settings, self.log = db, llm, settings, log
+        self.page_graph = self._page_graph()
+        self.graph = self._build_graph()
+
+    def _build_graph(self):
+        g = StateGraph(BuildState)
+        g.add_node("load", self._load)
+        g.add_node("plan", self._plan)
+        g.add_node("clean", self._clean)
+        g.add_node("page", self._page)
+        g.add_edge(START, "load")
+        g.add_conditional_edges("load", self._more_batches, ["plan", "clean"])
+        g.add_conditional_edges("plan", self._more_batches, ["plan", "clean"])
+        g.add_conditional_edges("clean", lambda s: [Send("page", {"page": p}) for p in s["todo"]] or END, ["page", END])
+        g.add_edge("page", END)
+        return g.compile()
+
+    def _page_graph(self):
+        g = StateGraph(PageState)
+        g.add_node("write", self._write)
+        g.add_node("check", self._check)
+        g.add_node("repair", self._repair)
+        g.add_node("save", self._save_node)
+        g.add_edge(START, "write")
+        g.add_edge("write", "check")
+        g.add_conditional_edges("check", lambda s: "repair" if s["issues"] and not s.get("repaired") else "save",
+                                ["repair", "save"])
+        g.add_edge("repair", "check")
+        g.add_edge("save", END)
+        return g.compile()
 
     def build(self) -> Report:
-        report = Report()
-        self._plan(report)
-        self._remove_orphans(report)
-        self._write(report)
+        # Mỗi lô tài liệu là một bước của đồ thị, nên nới giới hạn số bước mặc định.
+        state = self.graph.invoke({"results": []}, {"max_concurrency": self.settings.write_workers,
+                                                    "recursion_limit": 10_000})
+        results = state["results"]
+        errors = [r["error"] for r in results if r["error"]]
+        report = Report(written=len(results) - len(errors), review=sum(bool(r["issues"]) for r in results),
+                        removed=state["removed"], uncovered=state["uncovered"], failed=len(errors))
+        if errors and not report.written:
+            raise errors[0]
         self.log(f"Xong: viết {report.written} trang, {report.review} trang cần duyệt, xoá {report.removed} trang, "
                  f"{report.uncovered} đoạn chưa phân được, {report.failed} trang lỗi.")
         return report
 
     # --- Bước 1: phân trang ---
 
-    def _plan(self, report: Report) -> None:
+    def _load(self, state: BuildState) -> dict:
         with self.db.connect() as con:
             # Đoạn bị bỏ sót lần trước được thử lại ở lần build này.
-            chunks = con.execute("""SELECT * FROM chunks WHERE state IN ('new','uncovered')
-                                    ORDER BY document_id, ord""").fetchall()
+            chunks = [dict(c) for c in con.execute("""SELECT * FROM chunks WHERE state IN ('new','uncovered')
+                                                      ORDER BY document_id, ord""")]
         batches, size = [], 0
         for chunk in chunks:
             if not batches or size + len(chunk["text"]) > PLAN_BATCH_CHARS:
@@ -117,17 +182,27 @@ class WikiBuilder:
                 size = 0
             batches[-1].append(chunk)
             size += len(chunk["text"])
-        for number, batch in enumerate(batches, 1):
-            self.log(f"Phân trang lô {number}/{len(batches)} ({len(batch)} đoạn)")
-            left = self._plan_once(batch)
+        return {"batches": batches, "batch": 0, "left": [], "retried": False, "uncovered": 0}
+
+    @staticmethod
+    def _more_batches(state: BuildState) -> str:
+        return "plan" if state["batch"] < len(state["batches"]) else "clean"
+
+    def _plan(self, state: BuildState) -> dict:
+        number, total = state["batch"], len(state["batches"])
+        if state["left"]:
+            self.log(f"Model bỏ sót {len(state['left'])} đoạn, hỏi lại")
+            left = self._plan_once(state["left"])
+        else:
+            self.log(f"Phân trang lô {number + 1}/{total} ({len(state['batches'][number])} đoạn)")
+            left = self._plan_once(state["batches"][number])
             if left:
-                self.log(f"Model bỏ sót {len(left)} đoạn, hỏi lại")
-                left = self._plan_once(left)
-            if left:
-                report.uncovered += len(left)
-                self.log(f"Còn {len(left)} đoạn chưa phân được; vẫn tìm được khi hỏi đáp")
-                with self.db.connect() as con:
-                    con.executemany("UPDATE chunks SET state='uncovered' WHERE id=?", [(c["id"],) for c in left])
+                return {"left": left}  # vòng sau hỏi lại đúng một lần
+        if left:
+            self.log(f"Còn {len(left)} đoạn chưa phân được; vẫn tìm được khi hỏi đáp")
+            with self.db.connect() as con:
+                con.executemany("UPDATE chunks SET state='uncovered' WHERE id=?", [(c["id"],) for c in left])
+        return {"batch": number + 1, "left": [], "uncovered": state["uncovered"] + len(left)}
 
     def _plan_once(self, batch: list) -> list:
         """Phân trang một lô, lưu ngay, trả về các đoạn model bỏ sót."""
@@ -160,9 +235,22 @@ class WikiBuilder:
                             [(reason, i) for i, reason in skipped.items()])
         return [c for c in batch if c["id"] in alive and c["id"] not in assigned and c["id"] not in skipped]
 
-    # --- Bước 2: dọn trang mất hết nguồn ---
+    # --- Bước 2: dọn trang mất hết nguồn, chọn trang cần viết ---
 
-    def _remove_orphans(self, report: Report) -> None:
+    def _clean(self, state: BuildState) -> dict:
+        removed = self._remove_orphans()
+        with self.db.connect() as con:
+            dirty = [dict(p) for p in con.execute("""SELECT * FROM pages WHERE dirty=1
+                                   AND id IN (SELECT page_id FROM page_sources) ORDER BY id""")]
+        for page in dirty:
+            if page["locked"]:
+                self.log(f"Giữ nguyên trang BA đã sửa, nguồn vừa đổi: {page['title']}")
+        todo = [p for p in dirty if not p["locked"]]
+        if todo:
+            self.log(f"Viết {len(todo)} trang")
+        return {"removed": removed, "todo": todo}
+
+    def _remove_orphans(self) -> int:
         removed = []
         with self.db.connect() as con:
             orphans = con.execute("""SELECT id, title, locked FROM pages
@@ -176,61 +264,53 @@ class WikiBuilder:
                 con.execute("DELETE FROM pages WHERE id=?", (page["id"],))
                 index_page(con, page["id"])
                 removed.append(page["title"])
-        report.removed = len(removed)
         for title in removed:  # ghi log sau khi transaction trên đã đóng
             self.log(f"Xoá trang không còn nguồn: {title}")
+        return len(removed)
 
-    # --- Bước 3: viết, kiểm tra, sửa ---
+    # --- Bước 3: viết, kiểm tra, sửa (đồ thị con, mỗi trang một lần chạy) ---
 
-    def _write(self, report: Report) -> None:
-        with self.db.connect() as con:
-            dirty = con.execute("""SELECT * FROM pages WHERE dirty=1
-                                   AND id IN (SELECT page_id FROM page_sources) ORDER BY id""").fetchall()
-        locked = [p for p in dirty if p["locked"]]
-        todo = [p for p in dirty if not p["locked"]]
-        for page in locked:
-            self.log(f"Giữ nguyên trang BA đã sửa, nguồn vừa đổi: {page['title']}")
-        if not todo:
-            return
-        self.log(f"Viết {len(todo)} trang")
+    def _page(self, state: PageState) -> dict:
+        """Lỗi của một trang không được làm dừng các trang khác."""
+        page = state["page"]
+        try:
+            issues = self.page_graph.invoke({"page": page})["issues"]
+        except LLMError as exc:
+            self.log(f"Lỗi khi viết “{page['title']}”: {exc}")
+            return {"results": [{"error": exc, "issues": []}]}
+        self.log(f"{'Cần duyệt' if issues else 'Đã xuất bản'}: {page['title']}")
+        return {"results": [{"error": None, "issues": issues}]}
 
-        first_error: LLMError | None = None
-        with ThreadPoolExecutor(self.settings.write_workers) as pool:
-            for page, future in [(p, pool.submit(self._write_page, p)) for p in todo]:
-                try:
-                    issues = future.result()
-                except LLMError as exc:
-                    first_error = first_error or exc
-                    report.failed += 1
-                    self.log(f"Lỗi khi viết “{page['title']}”: {exc}")
-                    continue
-                report.written += 1
-                report.review += bool(issues)
-                self.log(f"{'Cần duyệt' if issues else 'Đã xuất bản'}: {page['title']}")
-        if first_error and not report.written:
-            raise first_error
-
-    def _write_page(self, page) -> list[str]:
+    def _write(self, state: PageState) -> dict:
+        page = state["page"]
         with self.db.connect() as con:
             chunks = con.execute("""SELECT c.* FROM chunks c JOIN page_sources s ON s.chunk_id=c.id
                                     WHERE s.page_id=? ORDER BY c.document_id, c.ord""", (page["id"],)).fetchall()
             others = con.execute("SELECT slug, title FROM pages WHERE id<>? ORDER BY slug", (page["id"],)).fetchall()
-        sources = {c["id"]: f"{c['heading']}\n{c['text']}" for c in chunks}
-        slugs = {o["slug"] for o in others}
         prompt = ("<trang_khac>\n" + "\n".join(f"- {o['slug']} | {o['title']}" for o in others) +
                   f"\n</trang_khac>\n\n{_render(chunks)}\n\n"
                   f"Viết trang “{page['title']}”. Trang này cần trả lời: {page['summary']}")
-        body = self.llm.structured(WRITE_SYSTEM, prompt, Draft, self.settings.build_effort).body
-        issues = check_page(body, sources, slugs)
-        if issues:
-            repair = (f"{prompt}\n\n<ban_nhap>\n{body}\n</ban_nhap>\n\nBản nháp trên có các lỗi sau. Sửa hết lỗi, giữ "
-                      "nguyên phần đã đúng, trả về toàn bộ trang. Ý nào không có nguồn thì bỏ.\n- " + "\n- ".join(issues))
-            fixed = self.llm.structured(WRITE_SYSTEM, repair, Draft, self.settings.build_effort).body
-            fixed_issues = check_page(fixed, sources, slugs)
-            if len(fixed_issues) <= len(issues):
-                body, issues = fixed, fixed_issues
-        self._save(page["id"], body, issues, set(sources))
-        return issues
+        return {"prompt": prompt, "sources": {c["id"]: f"{c['heading']}\n{c['text']}" for c in chunks},
+                "slugs": {o["slug"] for o in others}, "draft": self._draft(prompt)}
+
+    def _draft(self, prompt: str) -> str:
+        return self.llm.structured(WRITE_SYSTEM, prompt, Draft, self.settings.build_effort).body
+
+    def _check(self, state: PageState) -> dict:
+        issues = check_page(state["draft"], state["sources"], state["slugs"])
+        if "body" in state and len(issues) > len(state["issues"]):
+            return {}  # bản sửa tệ hơn thì giữ bản cũ
+        return {"body": state["draft"], "issues": issues}
+
+    def _repair(self, state: PageState) -> dict:
+        prompt = (f"{state['prompt']}\n\n<ban_nhap>\n{state['body']}\n</ban_nhap>\n\nBản nháp trên có các lỗi sau. Sửa "
+                  "hết lỗi, giữ nguyên phần đã đúng, trả về toàn bộ trang. Ý nào không có nguồn thì bỏ.\n- "
+                  + "\n- ".join(state["issues"]))
+        return {"draft": self._draft(prompt), "repaired": True}
+
+    def _save_node(self, state: PageState) -> dict:
+        self._save(state["page"]["id"], state["body"], state["issues"], set(state["sources"]))
+        return {}
 
     def _save(self, page_id: int, body: str, issues: list[str], used: set[int]) -> None:
         with self.db.connect() as con:

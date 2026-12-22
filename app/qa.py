@@ -3,7 +3,10 @@ import json
 import re
 from collections import defaultdict
 from collections.abc import Iterator
+from typing import TypedDict
 
+from langgraph.config import get_stream_writer
+from langgraph.graph import END, START, StateGraph
 from pydantic import BaseModel, ConfigDict
 
 from .config import Settings
@@ -56,9 +59,18 @@ def search(con, table: str, queries: list[str], limit: int) -> list[int]:
     return sorted(scores, key=lambda i: -scores[i])[:limit]
 
 
+class AskState(TypedDict, total=False):
+    question: str
+    history: list[tuple[str, str]]
+    queries: list[str]
+    sources: list[Source]
+    refs: list[dict]
+
+
 class Assistant:
     def __init__(self, db: Database, llm: LLM, settings: Settings):
         self.db, self.llm, self.settings = db, llm, settings
+        self.graph = self._graph()
 
     def retrieve(self, queries: list[str]) -> tuple[list[Source], list[dict]]:
         """Nguồn cho model, và thông tin hiển thị tương ứng từng nguồn."""
@@ -83,29 +95,58 @@ class Assistant:
                                   ORDER BY id DESC LIMIT ?""", (conversation, user_id, HISTORY_TURNS)).fetchall()
         return [(r["question"], r["answer"]) for r in reversed(rows)]
 
+    # --- Đồ thị: expand -> retrieve -> answer | no_source ---
+
+    def _graph(self):
+        g = StateGraph(AskState)
+        g.add_node("expand", self._expand)
+        g.add_node("retrieve", self._retrieve)
+        g.add_node("answer", self._answer)
+        g.add_node("no_source", self._no_source)
+        g.add_edge(START, "expand")
+        g.add_edge("expand", "retrieve")
+        g.add_conditional_edges("retrieve", lambda s: "answer" if s["sources"] else "no_source", ["answer", "no_source"])
+        g.add_edge("answer", END)
+        g.add_edge("no_source", END)
+        return g.compile()
+
+    def _expand(self, state: AskState) -> dict:
+        question, history = state["question"], state["history"]
+        context = "\n".join(f"Hỏi: {q}\nĐáp: {a[:500]}" for q, a in history)
+        prompt = f"<hoi_thoai>\n{context}\n</hoi_thoai>\n\nCâu hỏi: {question}" if history else question
+        return {"queries": [question, *self.llm.structured(EXPAND_SYSTEM, prompt, Queries, "low").queries[:4]]}
+
+    def _retrieve(self, state: AskState) -> dict:
+        sources, refs = self.retrieve(state["queries"])
+        return {"sources": sources, "refs": refs}
+
+    def _no_source(self, state: AskState) -> dict:
+        get_stream_writer()({"type": "text", "text": "Chưa có thông tin này trong tài liệu."})
+        return {}
+
+    def _answer(self, state: AskState) -> dict:
+        write, refs = get_stream_writer(), state["refs"]
+        numbers: dict[int, int] = {}  # document_index -> số hiển thị
+        for event in self.llm.answer(ANSWER_SYSTEM, state["history"], state["sources"], state["question"],
+                                     self.settings.answer_effort):
+            if isinstance(event, Text):
+                write({"type": "text", "text": event.text})
+            elif isinstance(event, Citation) and 0 <= event.source_index < len(refs):
+                number = numbers.setdefault(event.source_index, len(numbers) + 1)
+                write({"type": "cite", "n": number, "quote": event.quote, **refs[event.source_index]})
+        return {}
+
     def ask(self, question: str, conversation: str, user_id: int) -> Iterator[dict]:
         """Sinh sự kiện cho giao diện: text, cite, done, error."""
-        history = self._history(conversation, user_id)
+        answer, citations = "", []
         try:
-            context = "\n".join(f"Hỏi: {q}\nĐáp: {a[:500]}" for q, a in history)
-            prompt = f"<hoi_thoai>\n{context}\n</hoi_thoai>\n\nCâu hỏi: {question}" if history else question
-            expanded = self.llm.structured(EXPAND_SYSTEM, prompt, Queries, "low").queries[:4]
-            sources, refs = self.retrieve([question, *expanded])
-            answer, citations = "", []
-            if not sources:
-                answer = "Chưa có thông tin này trong tài liệu."
-                yield {"type": "text", "text": answer}
-            else:
-                numbers: dict[int, int] = {}  # document_index -> số hiển thị
-                for event in self.llm.answer(ANSWER_SYSTEM, history, sources, question, self.settings.answer_effort):
-                    if isinstance(event, Text):
-                        answer += event.text
-                        yield {"type": "text", "text": event.text}
-                    elif isinstance(event, Citation) and 0 <= event.source_index < len(refs):
-                        number = numbers.setdefault(event.source_index, len(numbers) + 1)
-                        cite = {"n": number, "quote": event.quote, **refs[event.source_index]}
-                        citations.append(cite)
-                        yield {"type": "cite", **cite}
+            for event in self.graph.stream({"question": question, "history": self._history(conversation, user_id)},
+                                           stream_mode="custom"):
+                if event["type"] == "text":
+                    answer += event["text"]
+                else:
+                    citations.append({k: v for k, v in event.items() if k != "type"})
+                yield event
         except LLMError as exc:
             yield {"type": "error", "message": str(exc)}
             return

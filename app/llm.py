@@ -1,10 +1,13 @@
-"""Mọi lời gọi tới Claude nằm ở đây. Phần còn lại của app chỉ dùng giao diện LLM."""
+"""Mọi lời gọi tới Claude nằm ở đây, qua LangChain. Phần còn lại của app chỉ dùng giao diện LLM."""
+import os
 from collections.abc import Iterator
 from dataclasses import dataclass
 from typing import Protocol, TypeVar
 
 import anthropic
 import pydantic
+from langchain_anthropic import ChatAnthropic
+from langchain_core.messages import AIMessage, HumanMessage, SystemMessage
 
 T = TypeVar("T", bound=pydantic.BaseModel)
 
@@ -52,42 +55,33 @@ def _readable(exc: anthropic.APIError) -> LLMError:
 
 
 class ClaudeLLM:
-    def __init__(self, model: str, client: anthropic.Anthropic | None = None):
+    def __init__(self, model: str):
         self.model = model
-        self._client = client
 
-    @property
-    def client(self) -> anthropic.Anthropic:
-        if self._client is None:
-            self._client = anthropic.Anthropic()
-        return self._client
+    def _chat(self, max_tokens: int, effort: str) -> ChatAnthropic:
+        if not (os.environ.get("ANTHROPIC_API_KEY") or os.environ.get("ANTHROPIC_AUTH_TOKEN")):
+            raise LLMError("Chưa cấu hình ANTHROPIC_API_KEY.")
+        # max_tokens và thinking phải đặt rõ: langchain-anthropic 1.9 chưa có hồ sơ của Opus 5.6, nếu để trống nó tự
+        # hạ max_tokens xuống 4096. streaming tránh hết thời gian chờ khi kết quả dài.
+        return ChatAnthropic(model=self.model, max_tokens=max_tokens, streaming=True, thinking={"type": "adaptive"},
+                             output_config={"effort": effort}, betas=FALLBACK["betas"],
+                             model_kwargs={"fallbacks": FALLBACK["fallbacks"]})
 
     def structured(self, system: str, prompt: str, schema: type[T], effort: str) -> T:
+        # json_schema: Opus 5.5 trở lên không cho ép gọi tool, cách mặc định của LangChain.
+        runnable = self._chat(64000, effort).with_structured_output(schema, method="json_schema", include_raw=True)
         reason = ""
         for _ in range(2):  # lỗi schema thường hết khi gửi lại
             try:
-                with self.client.beta.messages.stream(
-                    model=self.model,
-                    max_tokens=64000,
-                    system=system,
-                    messages=[{"role": "user", "content": prompt}],
-                    output_config={"effort": effort},
-                    output_format=schema,
-                    **FALLBACK,
-                ) as stream:
-                    message = stream.get_final_message()
-            except pydantic.ValidationError:
-                reason = "kết quả không đúng cấu trúc"
-                continue
+                result = runnable.invoke([SystemMessage(system), HumanMessage(prompt)])
             except anthropic.APIError as exc:
                 raise _readable(exc) from exc
-            except TypeError as exc:  # SDK báo thiếu thông tin đăng nhập
-                raise LLMError("Chưa cấu hình ANTHROPIC_API_KEY.") from exc
-            if message.stop_reason == "end_turn" and message.parsed_output is not None:
-                return message.parsed_output
-            if message.stop_reason == "refusal":
+            stop = result["raw"].response_metadata.get("stop_reason")
+            if stop == "refusal":
                 raise LLMError("Claude từ chối xử lý nội dung này.")
-            reason = message.stop_reason or "không rõ"
+            if stop == "end_turn" and result["parsed"] is not None:
+                return result["parsed"]
+            reason = "kết quả không đúng cấu trúc" if stop == "end_turn" else stop or "không rõ"
         raise LLMError(f"Claude không trả về kết quả dùng được ({reason}).")
 
     def answer(self, system, history, sources, question, effort):
@@ -97,29 +91,25 @@ class ClaudeLLM:
             "title": s.title[:250],
             "citations": {"enabled": True},
         } for s in sources]
-        messages = []
+        messages = [SystemMessage(system)]
         for asked, answered in history:
-            messages += [{"role": "user", "content": asked}, {"role": "assistant", "content": answered}]
-        messages.append({"role": "user", "content": [*documents, {"type": "text", "text": question}]})
+            messages += [HumanMessage(asked), AIMessage(answered)]
+        messages.append(HumanMessage([*documents, {"type": "text", "text": question}]))
+        stop = None
         try:
-            with self.client.beta.messages.stream(
-                model=self.model,
-                max_tokens=16000,
-                system=system,
-                messages=messages,
-                output_config={"effort": effort},
-                **FALLBACK,
-            ) as stream:
-                for event in stream:
-                    if event.type == "text":
-                        yield Text(event.text)
-                    elif event.type == "citation" and event.citation.type == "char_location":
-                        yield Citation(event.citation.document_index, event.citation.cited_text)
-                stop = stream.get_final_message().stop_reason
+            for chunk in self._chat(16000, effort).stream(messages):
+                stop = chunk.response_metadata.get("stop_reason") or stop
+                blocks = chunk.content if isinstance(chunk.content, list) else [{"type": "text", "text": chunk.content}]
+                for block in blocks:
+                    if block.get("type") != "text":
+                        continue
+                    if block.get("text"):
+                        yield Text(block["text"])
+                    for cite in block.get("citations") or []:
+                        if cite.get("type") == "char_location":
+                            yield Citation(cite["document_index"], cite["cited_text"])
         except anthropic.APIError as exc:
             raise _readable(exc) from exc
-        except TypeError as exc:
-            raise LLMError("Chưa cấu hình ANTHROPIC_API_KEY.") from exc
         if stop == "refusal":
             raise LLMError("Claude từ chối trả lời câu hỏi này.")
         if stop == "max_tokens":

@@ -1,9 +1,8 @@
-"""Chạy SDK thật với một máy chủ giả, để bắt lỗi tham số và cách đọc luồng sự kiện."""
+"""Chạy LangChain và SDK thật với một máy chủ giả, để bắt lỗi tham số và cách đọc luồng sự kiện."""
 import json
 import threading
 from http.server import BaseHTTPRequestHandler, HTTPServer
 
-import anthropic
 import pytest
 
 from app.harness import Draft
@@ -24,13 +23,13 @@ def sse(blocks, stop="end_turn"):
 
 
 @pytest.fixture
-def server():
+def server(monkeypatch):
     class Handler(BaseHTTPRequestHandler):
         def do_POST(self):
             srv = self.server
             srv.requests.append((dict(self.headers), json.loads(self.rfile.read(int(self.headers["content-length"])))))
             body = srv.replies.pop(0)
-            self.send_response(200)
+            self.send_response(srv.status)
             self.send_header("content-type", "text/event-stream")
             self.send_header("content-length", str(len(body)))
             self.end_headers()
@@ -40,11 +39,13 @@ def server():
             pass
 
     srv = HTTPServer(("127.0.0.1", 0), Handler)
-    srv.requests, srv.replies = [], []
+    srv.requests, srv.replies, srv.status = [], [], 200
     threading.Thread(target=srv.serve_forever, daemon=True).start()
-    http = anthropic.DefaultHttpxClient(trust_env=False)
-    srv.llm = ClaudeLLM("claude-opus-5-6", anthropic.Anthropic(
-        api_key="k", base_url=f"http://127.0.0.1:{srv.server_port}", http_client=http))
+    monkeypatch.setenv("ANTHROPIC_API_KEY", "k")
+    monkeypatch.setenv("ANTHROPIC_BASE_URL", f"http://127.0.0.1:{srv.server_port}")
+    monkeypatch.setenv("NO_PROXY", "127.0.0.1")
+    monkeypatch.setenv("no_proxy", "127.0.0.1")
+    srv.llm = ClaudeLLM("claude-opus-5-6")
     yield srv
     srv.shutdown()
 
@@ -55,7 +56,7 @@ def test_structured_retries_bad_json_and_parses(server):
     headers, body = server.requests[1]
     assert body["output_config"]["effort"] == "medium" and body["output_config"]["format"]["type"] == "json_schema"
     assert body["fallbacks"] == "default" and "server-side-fallback-2026-07-01" in headers["anthropic-beta"]
-    assert "temperature" not in body and "thinking" not in body
+    assert "temperature" not in body and "tool_choice" not in body and body["max_tokens"] == 64000
 
 
 def test_answer_streams_text_and_citations(server):
@@ -74,9 +75,17 @@ def test_refusal_is_reported(server):
         list(server.llm.answer("s", [], [Source("A", "a")], "?", "low"))
 
 
-def test_missing_key_is_reported(monkeypatch, tmp_path):
-    for name in ("ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN", "ANTHROPIC_PROFILE"):
+def test_bad_key_is_reported(server):
+    server.status = 401
+    server.replies = [b'{"type":"error","error":{"type":"authentication_error","message":"x"}}'] * 2
+    with pytest.raises(LLMError, match="API key"):
+        server.llm.structured("s", "p", Draft, "low")
+    with pytest.raises(LLMError, match="API key"):
+        list(server.llm.answer("s", [], [Source("A", "a")], "?", "low"))
+
+
+def test_missing_key_is_reported(monkeypatch):
+    for name in ("ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN"):
         monkeypatch.delenv(name, raising=False)
-    monkeypatch.setenv("HOME", str(tmp_path))
     with pytest.raises(LLMError, match="ANTHROPIC_API_KEY"):
         ClaudeLLM("claude-opus-5-6").structured("s", "p", Draft, "low")
