@@ -6,7 +6,7 @@ from http.server import BaseHTTPRequestHandler, HTTPServer
 import pytest
 
 from app.harness import Draft
-from app.llm import Citation, ClaudeLLM, LLMError, Source, Text
+from app.llm import Citation, ClaudeLLM, LLMError, OllamaLLM, Source, Text, parse_markers
 
 
 def sse(blocks, stop="end_turn"):
@@ -27,6 +27,7 @@ def server(monkeypatch):
     class Handler(BaseHTTPRequestHandler):
         def do_POST(self):
             srv = self.server
+            srv.path = self.path
             srv.requests.append((dict(self.headers), json.loads(self.rfile.read(int(self.headers["content-length"])))))
             body = srv.replies.pop(0)
             self.send_response(srv.status)
@@ -89,3 +90,49 @@ def test_missing_key_is_reported(monkeypatch):
         monkeypatch.delenv(name, raising=False)
     with pytest.raises(LLMError, match="ANTHROPIC_API_KEY"):
         ClaudeLLM("claude-opus-5-6").structured("s", "p", Draft, "low")
+
+
+# --- Ollama ---
+
+def ndjson(*parts):
+    lines = [{"model": "qwen3:8b", "created_at": "2026-01-01T00:00:00Z", "message": {"role": "assistant", "content": p}, "done": False} for p in parts]
+    lines.append({"model": "qwen3:8b", "created_at": "2026-01-01T00:00:00Z", "message": {"role": "assistant", "content": ""}, "done": True, "done_reason": "stop"})
+    return "\n".join(map(json.dumps, lines)).encode() + b"\n"
+
+
+@pytest.fixture
+def qwen(server):
+    server.qwen = OllamaLLM("qwen3:8b", f"http://127.0.0.1:{server.server_port}", 8192)
+    return server
+
+
+def test_ollama_structured(qwen):
+    qwen.replies = [ndjson("khong phai json"), ndjson('{"body": ', '"xin chào"}')]
+    assert qwen.qwen.structured("s", "p", Draft, "medium").body == "xin chào"
+    body = qwen.requests[0][1]
+    assert qwen.path == "/api/chat" and body["think"] is False and body["options"]["num_ctx"] == 8192
+    assert body["format"]["properties"]["body"]["type"] == "string"
+
+
+def test_ollama_answer_turns_markers_into_citations(qwen):
+    qwen.replies = [ndjson("Duyệt trong 2 ngày [", "2", "]. Xem [ghi chú] [9].")]
+    out = list(qwen.qwen.answer("s", [], [Source("A", "Phí 5.000"), Source("B", "Nộp đơn.\nDuyệt trong 2 ngày làm việc.")], "?", "low"))
+    assert "".join(e.text for e in out if isinstance(e, Text)) == "Duyệt trong 2 ngày. Xem [ghi chú]."
+    assert [e for e in out if isinstance(e, Citation)] == [Citation(1, "Duyệt trong 2 ngày làm việc.")]
+
+
+def test_markers_do_not_depend_on_how_the_stream_is_cut():
+    text = "Ý một [1, 2].\n- Ý hai [2]\n[3"
+    sources = [Source("A", "Ý một"), Source("B", "Ý hai")]
+    results = {tuple((type(e).__name__, getattr(e, "source_index", None)) for e in parse_markers(cut, sources) if isinstance(e, Citation))
+               for cut in ([text], list(text), [text[:8], text[8:]])}
+    texts = {"".join(e.text for e in parse_markers(cut, sources) if isinstance(e, Text)) for cut in ([text], list(text))}
+    assert results == {(("Citation", 0), ("Citation", 1), ("Citation", 1))} and texts == {"Ý một.\n- Ý hai\n[3"}
+
+
+def test_ollama_errors_say_what_to_do(qwen):
+    qwen.status, qwen.replies = 404, [b'{"error":"model not found"}']
+    with pytest.raises(LLMError, match="ollama pull qwen3:8b"):
+        qwen.qwen.structured("s", "p", Draft, "low")
+    with pytest.raises(LLMError, match="Không kết nối được Ollama"):
+        list(OllamaLLM("qwen3:8b", "http://127.0.0.1:9", 8192).answer("s", [], [], "?", "low"))

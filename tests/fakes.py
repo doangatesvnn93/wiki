@@ -1,16 +1,18 @@
-"""LLM giả, xác định trước: đủ để chạy thật toàn bộ luồng mà không cần API key."""
+"""LLM, embedding và máy chủ đăng nhập giả: đủ để chạy toàn bộ luồng mà không cần dịch vụ ngoài."""
 import re
 
-from app.db import slugify
 from app.harness import Draft, Plan, PlannedPage, SkippedChunk
 from app.llm import Citation, Text
 from app.qa import Queries
+from app.search import DIMENSIONS, fold, slugify
 
 DOAN = re.compile(r'<doan id="(\d+)" muc="([^"]*)">\n(.*?)\n</doan>', re.S)
 
 
 class FakeLLM:
     """Mỗi mục cấp 1 thành một trang; thân trang chép lại đoạn nguồn kèm trích dẫn."""
+
+    max_chars = 200_000
 
     def __init__(self):
         self.calls = []
@@ -62,4 +64,19 @@ class FakeLLM:
         yield Text(sources[index].text)
         yield Citation(index, sources[index].text[:80])
         yield Text("\n\nXem thêm trên wiki.")
-        yield Citation(0, sources[0].text[:80])
+        yield Citation(len(sources) - 1, sources[-1].text[:80])
+
+
+class FakeEmbedder:
+    """Vector đếm từ; thêm một từ đồng nghĩa để phân biệt được với tìm theo từ khoá."""
+    name = "fake"
+    synonyms = {"tran": "han"}
+
+    def documents(self, texts):
+        return [self.query(t) for t in texts]
+
+    def query(self, text):
+        vector = [0.0] * DIMENSIONS
+        for word in fold(text).split():
+            vector[sum(map(ord, self.synonyms.get(word, word))) * 31 % DIMENSIONS] += 1
+        return vector

@@ -2,7 +2,6 @@
 import hashlib
 import json
 import os
-import sqlite3
 import tempfile
 from contextlib import asynccontextmanager
 from pathlib import Path
@@ -12,33 +11,18 @@ from fastapi import Depends, FastAPI, HTTPException, Request, UploadFile
 from fastapi.responses import FileResponse, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
-from starlette.middleware.sessions import SessionMiddleware
 
-from .auth import LoginLimiter, authenticate, current_user, ensure_admin, hash_password, require
-from .config import load_settings, session_secret
-from .db import Database, index_page
+from .auth import TokenVerifier, current_user, require
+from .config import load_settings
+from .db import Database
 from .ingest import delete_document, parse_file, save_document
 from .jobs import Worker
-from .llm import LLM, ClaudeLLM
+from .llm import LLM, create_llm
 from .parsers import ParseError
-from .qa import Assistant, search
+from .qa import Assistant
+from .search import Embedder, OllamaEmbedder, Search, index_page
 
-WEB = Path(__file__).resolve().parent.parent / "web"
-
-
-class Login(BaseModel):
-    username: str
-    password: str
-
-
-class NewUser(BaseModel):
-    username: str = Field(min_length=2, max_length=60, pattern=r"^[\w.@-]+$")
-    password: str = Field(min_length=8, max_length=200)
-    role: Literal["viewer", "editor", "admin"]
-
-
-class NewPassword(BaseModel):
-    password: str = Field(min_length=8, max_length=200)
+WEB = Path(__file__).resolve().parent.parent / "web" / "dist"
 
 
 class ConfluenceImport(BaseModel):
@@ -63,14 +47,16 @@ class Feedback(BaseModel):
     value: Literal[-1, 1]
 
 
-def create_app(llm: LLM | None = None, start_worker: bool = True, confluence_transport=None) -> FastAPI:
+def create_app(llm: LLM | None = None, embedder: Embedder | None = None, start_worker: bool = True,
+               confluence_transport=None) -> FastAPI:
     settings = load_settings()
-    db = Database(settings.db_path)
-    llm = llm or ClaudeLLM(settings.model)
-    worker = Worker(db, llm, settings, confluence_transport)
-    assistant = Assistant(db, llm, settings)
-    limiter = LoginLimiter()
-    ensure_admin(db)
+    db = Database(settings.database_url)
+    llm = llm or create_llm(settings)
+    if embedder is None and settings.embedding_model:
+        embedder = OllamaEmbedder(settings.embedding_model, settings.ollama_base_url)
+    search = Search(db, embedder)
+    worker = Worker(db, llm, search, settings, confluence_transport)
+    assistant = Assistant(db, llm, search, settings)
 
     @asynccontextmanager
     async def lifespan(app):
@@ -78,27 +64,26 @@ def create_app(llm: LLM | None = None, start_worker: bool = True, confluence_tra
             worker.start()
         yield
         worker.stop()
+        db.close()
 
     app = FastAPI(title="Wiki nghiệp vụ", lifespan=lifespan, docs_url=None, redoc_url=None, openapi_url=None)
-    app.state.db, app.state.worker = db, worker
-    app.add_middleware(SessionMiddleware, secret_key=session_secret(settings), session_cookie="wiki_session",
-                       max_age=12 * 3600, same_site="strict", https_only=settings.cookie_secure)
+    app.state.db, app.state.worker, app.state.verifier = db, worker, TokenVerifier(settings)
 
     @app.middleware("http")
     async def security_headers(request: Request, call_next):
         response = await call_next(request)
         response.headers["Content-Security-Policy"] = (
-            "default-src 'self'; img-src 'self' data:; object-src 'none'; base-uri 'none'; "
-            "form-action 'self'; frame-ancestors 'none'")
+            f"default-src 'self'; connect-src 'self' {settings.keycloak_url}; img-src 'self' data:; object-src 'none'; "
+            f"base-uri 'none'; form-action 'self' {settings.keycloak_url}; frame-ancestors 'none'")
         response.headers["X-Content-Type-Options"] = "nosniff"
         response.headers["Referrer-Policy"] = "same-origin"
         return response
 
-    viewer, editor, admin = Depends(current_user), Depends(require("editor")), Depends(require("admin"))
+    viewer, editor = Depends(current_user), Depends(require("editor"))
 
     def rows(sql: str, *args) -> list[dict]:
         with db.connect() as con:
-            return [dict(r) for r in con.execute(sql, args)]
+            return con.execute(sql, args or None).fetchall()
 
     def one(sql: str, *args) -> dict:
         found = rows(sql, *args)
@@ -106,73 +91,26 @@ def create_app(llm: LLM | None = None, start_worker: bool = True, confluence_tra
             raise HTTPException(404, "Không tìm thấy.")
         return found[0]
 
-    # --- Tài khoản ---
+    # --- Đăng nhập: do Keycloak lo, ở đây chỉ cho giao diện biết phải tới đâu ---
 
-    @app.post("/api/login")
-    def login(data: Login, request: Request):
-        keys = (f"u:{data.username}", f"ip:{request.client.host if request.client else ''}")
-        if limiter.blocked(*keys):
-            raise HTTPException(429, "Sai quá nhiều lần. Hãy thử lại sau 5 phút.")
-        user = authenticate(db, data.username, data.password)
-        if not user:
-            limiter.fail(*keys)
-            raise HTTPException(401, "Sai tên đăng nhập hoặc mật khẩu.")
-        request.session.clear()
-        request.session.update(uid=user["id"], pw=user["password_hash"][:16])
-        return {"id": user["id"], "username": user["username"], "role": user["role"]}
-
-    @app.post("/api/logout")
-    def logout(request: Request):
-        request.session.clear()
-        return {}
+    @app.get("/api/config")
+    def config():
+        return {"url": settings.keycloak_url, "realm": settings.keycloak_realm, "clientId": settings.keycloak_client_id}
 
     @app.get("/api/me")
     def me(user=viewer):
         return user
 
-    @app.post("/api/me/password")
-    def change_password(data: NewPassword, request: Request, user=viewer):
-        hashed = hash_password(data.password)
-        with db.connect() as con:
-            con.execute("UPDATE users SET password_hash=? WHERE id=?", (hashed, user["id"]))
-        request.session["pw"] = hashed[:16]
-        return {}
-
-    @app.get("/api/users")
-    def users(_=admin):
-        return rows("SELECT id, username, role, created_at FROM users ORDER BY username")
-
-    @app.post("/api/users")
-    def add_user(data: NewUser, _=admin):
-        try:
-            with db.connect() as con:
-                con.execute("INSERT INTO users (username, password_hash, role) VALUES (?,?,?)",
-                            (data.username, hash_password(data.password), data.role))
-        except sqlite3.IntegrityError:
-            raise HTTPException(409, "Tên đăng nhập đã tồn tại.")
-        return {}
-
-    @app.delete("/api/users/{user_id}")
-    def delete_user(user_id: int, user=admin):
-        if user_id == user["id"]:
-            raise HTTPException(400, "Không thể tự xoá tài khoản của mình.")
-        with db.connect() as con:
-            con.execute("DELETE FROM users WHERE id=?", (user_id,))
-        return {}
-
     # --- Tài liệu ---
 
     @app.get("/api/documents")
     def documents(_=viewer):
-        found = rows("""SELECT d.id, d.title, d.source_type, d.source_ref, d.source_url, d.version, d.warnings,
+        return rows("""SELECT d.id, d.title, d.source_type, d.source_ref, d.source_url, d.version, d.warnings,
                         d.uploaded_by, d.updated_at, count(c.id) AS chunks,
-                        coalesce(sum(c.state='assigned'),0) AS assigned, coalesce(sum(c.state='skipped'),0) AS skipped,
-                        coalesce(sum(c.state='uncovered'),0) AS uncovered, coalesce(sum(c.state='new'),0) AS new
+                        count(*) FILTER (WHERE c.state='assigned') AS assigned, count(*) FILTER (WHERE c.state='skipped') AS skipped,
+                        count(*) FILTER (WHERE c.state='uncovered') AS uncovered, count(*) FILTER (WHERE c.state='new') AS new
                         FROM documents d LEFT JOIN chunks c ON c.document_id=d.id
                         GROUP BY d.id ORDER BY d.updated_at DESC, d.id DESC""")
-        for d in found:
-            d["warnings"] = json.loads(d["warnings"])
-        return found
 
     @app.post("/api/documents")
     def upload(file: UploadFile, user=editor):
@@ -212,15 +150,14 @@ def create_app(llm: LLM | None = None, start_worker: bool = True, confluence_tra
     @app.get("/api/documents/{doc_id}")
     def document(doc_id: int, _=viewer):
         doc = one("""SELECT id, title, source_type, source_ref, source_url, version, updated_at, warnings,
-                     file_path IS NOT NULL AS has_file FROM documents WHERE id=?""", doc_id)
-        doc["warnings"] = json.loads(doc["warnings"])
+                     file_path IS NOT NULL AS has_file FROM documents WHERE id=%s""", doc_id)
         doc["chunks"] = rows("""SELECT id, heading, page, text, state, skip_reason FROM chunks
-                                WHERE document_id=? ORDER BY ord""", doc_id)
+                                WHERE document_id=%s ORDER BY ord""", doc_id)
         return doc
 
     @app.get("/api/documents/{doc_id}/file")
     def document_file(doc_id: int, _=viewer):
-        doc = one("SELECT source_ref, file_path FROM documents WHERE id=?", doc_id)
+        doc = one("SELECT source_ref, file_path FROM documents WHERE id=%s", doc_id)
         if not doc["file_path"] or not Path(doc["file_path"]).exists():
             raise HTTPException(404, "Tài liệu này không có file gốc.")
         return FileResponse(doc["file_path"], filename=doc["source_ref"])  # luôn tải về, không mở trong trang
@@ -235,56 +172,55 @@ def create_app(llm: LLM | None = None, start_worker: bool = True, confluence_tra
 
     @app.get("/api/pages")
     def pages(q: str = "", user=viewer):
-        visible = "1" if user["role"] != "viewer" else "status='published'"
+        visible = "true" if user["role"] != "viewer" else "status='published'"
         columns = "id, slug, title, category, summary, status, dirty, locked, updated_at"
         if not q.strip():
             return rows(f"SELECT {columns} FROM pages WHERE {visible} ORDER BY category, title")
-        with db.connect() as con:
-            ids = search(con, "page_fts", [q], 30)
-            found = [con.execute(f"SELECT {columns} FROM pages WHERE id=? AND {visible}", (i,)).fetchone() for i in ids]
-        return [dict(p) for p in found if p]
+        ids = search.pages([q], 30)
+        found = {p["id"]: p for p in rows(f"SELECT {columns} FROM pages WHERE id=ANY(%s) AND {visible}", ids)}
+        return [found[i] for i in ids if i in found]
 
     @app.get("/api/pages/{slug}")
     def page(slug: str, user=viewer):
-        p = one("SELECT * FROM pages WHERE slug=?", slug)
+        p = one("SELECT id, slug, title, category, summary, body, status, issues, dirty, locked, updated_at FROM pages "
+                "WHERE slug=%s", slug)
         if user["role"] == "viewer" and p["status"] != "published":
             raise HTTPException(404, "Không tìm thấy.")
-        p["issues"] = json.loads(p["issues"])
         p["sources"] = rows("""SELECT c.id, c.heading, c.page, c.document_id, d.title FROM page_sources s
                                JOIN chunks c ON c.id=s.chunk_id JOIN documents d ON d.id=c.document_id
-                               WHERE s.page_id=? ORDER BY d.title, c.ord""", p["id"])
+                               WHERE s.page_id=%s ORDER BY d.title, c.ord""", p["id"])
         p["slugs"] = [r["slug"] for r in rows("SELECT slug FROM pages")]
         return p
 
     @app.put("/api/pages/{slug}")
     def edit_page(slug: str, data: PageEdit, user=editor):
-        p = one("SELECT id FROM pages WHERE slug=?", slug)
+        p = one("SELECT id FROM pages WHERE slug=%s", slug)
         with db.connect() as con:
-            con.execute("""UPDATE pages SET body=?, status='published', issues='[]', dirty=0, locked=1,
-                           updated_at=datetime('now') WHERE id=?""", (data.body, p["id"]))
-            con.execute("INSERT INTO revisions (page_id, body, author) VALUES (?,?,?)",
+            con.execute("""UPDATE pages SET body=%s, status='published', issues='[]', dirty=false, locked=true,
+                           updated_at=now() WHERE id=%s""", (data.body, p["id"]))
+            con.execute("INSERT INTO revisions (page_id, body, author) VALUES (%s,%s,%s)",
                         (p["id"], data.body, user["username"]))
             index_page(con, p["id"])
         return {}
 
     @app.post("/api/pages/{slug}/action")
     def page_action(slug: str, data: PageAction, user=editor):
-        p = one("SELECT id, body FROM pages WHERE slug=?", slug)
+        p = one("SELECT id, body FROM pages WHERE slug=%s", slug)
         if data.action == "approve":
             if not p["body"]:
                 raise HTTPException(400, "Trang chưa có nội dung.")
             with db.connect() as con:
-                con.execute("UPDATE pages SET status='published', issues='[]' WHERE id=?", (p["id"],))
+                con.execute("UPDATE pages SET status='published', issues='[]' WHERE id=%s", (p["id"],))
                 index_page(con, p["id"])
             return {}
         with db.connect() as con:
-            con.execute("UPDATE pages SET locked=0, dirty=1 WHERE id=?", (p["id"],))
+            con.execute("UPDATE pages SET locked=false, dirty=true WHERE id=%s", (p["id"],))
         return {"job": worker.enqueue("build", user["username"])}
 
     @app.get("/api/pages/{slug}/revisions")
     def revisions(slug: str, _=editor):
-        p = one("SELECT id FROM pages WHERE slug=?", slug)
-        return rows("SELECT id, body, author, created_at FROM revisions WHERE page_id=? ORDER BY id DESC LIMIT 30", p["id"])
+        p = one("SELECT id FROM pages WHERE slug=%s", slug)
+        return rows("SELECT id, body, author, created_at FROM revisions WHERE page_id=%s ORDER BY id DESC LIMIT 30", p["id"])
 
     # --- Tiến trình build ---
 
@@ -302,7 +238,7 @@ def create_app(llm: LLM | None = None, start_worker: bool = True, confluence_tra
     @app.post("/api/ask")
     def ask(data: Ask, user=viewer):
         def stream():
-            for event in assistant.ask(data.question.strip(), data.conversation, user["id"]):
+            for event in assistant.ask(data.question.strip(), data.conversation, user["id"], user["username"]):
                 yield json.dumps(event, ensure_ascii=False) + "\n"
         return StreamingResponse(stream(), media_type="application/x-ndjson",
                                  headers={"Cache-Control": "no-store", "X-Accel-Buffering": "no"})
@@ -310,23 +246,29 @@ def create_app(llm: LLM | None = None, start_worker: bool = True, confluence_tra
     @app.post("/api/questions/{qid}/feedback")
     def feedback(qid: int, data: Feedback, user=viewer):
         with db.connect() as con:
-            con.execute("UPDATE questions SET feedback=? WHERE id=? AND user_id=?", (data.value, qid, user["id"]))
+            con.execute("UPDATE questions SET feedback=%s WHERE id=%s AND user_id=%s", (data.value, qid, user["id"]))
         return {}
 
     @app.get("/api/gaps")
     def gaps(_=editor):
-        return rows("""SELECT q.id, q.question, q.answer, q.answered, q.feedback, q.created_at, u.username
-                       FROM questions q JOIN users u ON u.id=q.user_id
-                       WHERE q.answered=0 OR q.feedback=-1 ORDER BY q.id DESC LIMIT 200""")
+        return rows("""SELECT q.id, q.question, q.answer, q.answered, q.feedback, q.created_at, q.username
+                       FROM questions q
+                       WHERE NOT q.answered OR q.feedback=-1 ORDER BY q.id DESC LIMIT 200""")
 
     @app.get("/healthz")
     def health():
         rows("SELECT 1")
         return {"ok": True}
 
-    @app.get("/")
-    def index():
-        return FileResponse(WEB / "index.html")
+    @app.api_route("/api/{path:path}", methods=["GET", "POST", "PUT", "DELETE"])
+    def unknown_api(path: str):
+        raise HTTPException(404, "Không tìm thấy.")
 
-    app.mount("/static", StaticFiles(directory=WEB), name="static")
+    if WEB.exists():  # chưa build giao diện thì chỉ có API; lúc phát triển dùng `npm run dev`
+        app.mount("/assets", StaticFiles(directory=WEB / "assets"), name="assets")
+
+        @app.get("/{path:path}")
+        def index(path: str):
+            return FileResponse(WEB / "index.html", headers={"Cache-Control": "no-cache"})
+
     return app

@@ -1,9 +1,54 @@
+# Chạy trên máy cá nhân: mọi cổng chỉ mở cho localhost. Keycloak chạy chế độ dev, không dùng nguyên như vậy cho máy chủ thật.
+name: wiki
 services:
+  db:
+    image: pgvector/pgvector:pg17
+    environment:
+      POSTGRES_USER: wiki
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-wiki}
+      POSTGRES_DB: wiki
+    volumes:
+      - db-data:/var/lib/postgresql/data
+      - ./deploy/init-db.sql:/docker-entrypoint-initdb.d/init-db.sql:ro
+    ports: ["127.0.0.1:5433:5432"]
+    healthcheck:
+      # Qua TCP: lúc khởi tạo lần đầu, PostgreSQL chỉ nghe socket nội bộ.
+      test: ["CMD", "pg_isready", "-h", "127.0.0.1", "-U", "wiki"]
+      interval: 3s
+      retries: 40
+
+  keycloak:
+    image: quay.io/keycloak/keycloak:26.8.4
+    command: start-dev --import-realm
+    environment:
+      KC_BOOTSTRAP_ADMIN_USERNAME: admin
+      KC_BOOTSTRAP_ADMIN_PASSWORD: ${KEYCLOAK_ADMIN_PASSWORD:-admin}
+      KC_DB: postgres
+      KC_DB_URL: jdbc:postgresql://db:5432/keycloak
+      KC_DB_USERNAME: wiki
+      KC_DB_PASSWORD: ${POSTGRES_PASSWORD:-wiki}
+      KC_HOSTNAME: http://localhost:${KEYCLOAK_PORT:-8180}
+      KC_HOSTNAME_BACKCHANNEL_DYNAMIC: "true"
+      # Dùng trong keycloak-realm.json
+      WIKI_PORT: ${WIKI_PORT:-8000}
+      WIKI_DEV_PASSWORD: ${WIKI_DEV_PASSWORD:-wiki-local}
+    volumes: ["./deploy/keycloak-realm.json:/opt/keycloak/data/import/wiki.json:ro"]
+    ports: ["127.0.0.1:${KEYCLOAK_PORT:-8180}:8080"]
+    depends_on: { db: { condition: service_healthy } }
+
   wiki:
     build: .
     env_file: .env
-    ports: ["8000:8000"]
-    volumes: ["wiki-data:/data"]
-    restart: unless-stopped
+    environment:
+      DATABASE_URL: postgresql://wiki:${POSTGRES_PASSWORD:-wiki}@db:5432/wiki
+      KEYCLOAK_URL: http://localhost:${KEYCLOAK_PORT:-8180}
+      KEYCLOAK_INTERNAL_URL: http://keycloak:8080
+      OLLAMA_BASE_URL: ${OLLAMA_BASE_URL:-http://host.docker.internal:11434}
+    extra_hosts: ["host.docker.internal:host-gateway"]
+    volumes: ["wiki-files:/data"]
+    ports: ["127.0.0.1:${WIKI_PORT:-8000}:8000"]
+    depends_on: { db: { condition: service_healthy } }
+
 volumes:
-  wiki-data:
+  db-data:
+  wiki-files:

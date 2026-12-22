@@ -4,25 +4,32 @@ Portal cho BA và nghiệp vụ tải tài liệu lên (DOCX, PDF, Confluence). 
 
 ## Chạy
 
-Cần Docker và một API key của Claude ([tạo tại đây](https://platform.claude.com)).
+Cần Docker và [Ollama](https://ollama.com) với model Qwen3 8B (`ollama pull qwen3:8b`).
 
 ```bash
-cp .env.example .env      # điền ANTHROPIC_API_KEY và ADMIN_PASSWORD
+cp .env.example .env
 docker compose up --build
 ```
 
-Mở http://localhost:8000 và đăng nhập bằng `admin`. Nếu để trống `ADMIN_PASSWORD`, mật khẩu được sinh ngẫu nhiên và in ra log ở lần chạy đầu.
+Mở http://localhost:8000. Lần đầu Keycloak cần khoảng một phút để khởi động. Ba tài khoản mẫu, cùng mật khẩu `wiki-local`:
 
-Chạy không cần Docker (Python 3.11 trở lên):
+| Tài khoản | Vai trò |
+| --- | --- |
+| `quantri` | Quản trị |
+| `ba` | BA / Nghiệp vụ |
+| `nhanvien` | Người dùng |
+
+Thêm người dùng tại http://localhost:8180 (tài khoản `admin`, mật khẩu `admin`): chọn realm `wiki`, tạo user, rồi gán một trong các vai trò `viewer`, `editor`, `admin`. Đổi các mật khẩu này trong `.env` trước lần chạy đầu tiên.
+
+Cấu hình này dành cho máy cá nhân: mọi cổng chỉ mở cho localhost và Keycloak chạy chế độ dev.
+
+### Chuyển sang Claude
+
+Đặt `LLM_PROVIDER=claude` và `ANTHROPIC_API_KEY` ([tạo tại đây](https://platform.claude.com)) trong `.env`, rồi `docker compose up -d`. Trang đã có không tự viết lại. Muốn Claude viết lại toàn bộ (trừ trang BA đã sửa):
 
 ```bash
-python3 -m venv .venv && . .venv/bin/activate
-pip install -r requirements-dev.txt
-set -a; . ./.env; set +a
-uvicorn app.main:create_app --factory --port 8000
+docker compose exec wiki python -m app.cli rebuild
 ```
-
-Chỉ chạy **một** tiến trình uvicorn, vì luồng dựng wiki nằm trong ứng dụng.
 
 ## Vai trò
 
@@ -30,7 +37,7 @@ Chỉ chạy **một** tiến trình uvicorn, vì luồng dựng wiki nằm tron
 | --- | --- |
 | Người dùng | Hỏi đáp, đọc wiki và tài liệu gốc |
 | BA / Nghiệp vụ | Thêm: tải và xoá tài liệu, sửa và duyệt trang, xem câu hỏi còn thiếu |
-| Quản trị | Thêm: quản lý tài khoản |
+| Quản trị | Như BA. Tài khoản được quản lý trong Keycloak |
 
 Mọi người đã đăng nhập đều xem được mọi tài liệu. Chưa có phân quyền theo từng tài liệu.
 
@@ -38,18 +45,18 @@ Mọi người đã đăng nhập đều xem được mọi tài liệu. Chưa c
 
 ```
 tài liệu -> đoạn -> phân trang -> viết trang -> kiểm tra -> xuất bản
-                    (Claude)     (Claude)      (code)  \-> sửa 1 lần -> cần BA duyệt
+                    (LLM)        (LLM)        (code)  \-> sửa 1 lần -> cần BA duyệt
 ```
 
 1. **Đọc**: tách tài liệu thành các đoạn, giữ mục và số trang. DOCX đọc cả bảng, tracked changes và content control.
-2. **Phân trang**: Claude xếp từng đoạn vào trang theo chủ đề, dùng lại trang đã có. Đoạn bị bỏ sót được hỏi lại một lần, sau đó hiện ở mục Tài liệu.
+2. **Phân trang**: model xếp từng đoạn vào trang theo chủ đề, dùng lại trang đã có. Đoạn bị bỏ sót được hỏi lại một lần, sau đó hiện ở mục Tài liệu.
 3. **Viết**: mỗi trang được viết chỉ từ các đoạn của nó, có thể gộp nhiều tài liệu. Chỗ các nguồn mâu thuẫn được nêu rõ.
 4. **Kiểm tra** (`app/verify.py`, không dùng model): trích dẫn phải đúng nguồn, khối nội dung nào cũng có trích dẫn, mọi con số phải có trong đoạn được trích, liên kết phải tồn tại. Kiểm tra này bắt số sai và nguồn sai, nhưng không bắt được câu diễn giải sai ý.
 5. **Xuất bản**: trang đạt thì hiện ngay. Trang không đạt chờ BA duyệt, và chưa được dùng để trả lời.
 
 Tải lại file cùng tên là cập nhật: chỉ trang có đoạn thay đổi mới được viết lại. Trang BA đã sửa tay không bị ghi đè. Build bị ngắt sẽ chạy tiếp từ chỗ dừng.
 
-Luồng dựng wiki (`app/harness.py`) và hỏi đáp (`app/qa.py`) là đồ thị LangGraph; Claude được gọi qua LangChain (`app/llm.py`).
+Luồng dựng wiki (`app/harness.py`) và hỏi đáp (`app/qa.py`) là đồ thị LangGraph; model được gọi qua LangChain (`app/llm.py`).
 
 Chạy từ dòng lệnh:
 
@@ -68,24 +75,33 @@ Token này quyết định trang nào lấy được, và nội dung lấy về 
 
 ## Dữ liệu đi đâu
 
-File, wiki và câu hỏi nằm trong `DATA_DIR` (volume `wiki-data`). Nội dung tài liệu và câu hỏi được gửi tới Claude API khi dựng wiki và trả lời. Model mặc định `claude-opus-5-6` yêu cầu Anthropic lưu dữ liệu 30 ngày; tổ chức cần zero data retention đặt `CLAUDE_MODEL=claude-opus-5-5`. LangSmith tắt theo mặc định; đặt `LANGSMITH_TRACING=true` sẽ gửi cả nội dung tài liệu tới LangSmith. Hãy xác nhận với bộ phận bảo mật trước khi tải tài liệu nội bộ lên.
+Wiki, câu hỏi và tài khoản nằm trong PostgreSQL (volume `db-data`), file gốc trong volume `wiki-files`. Với Ollama, nội dung không ra khỏi máy. Với Claude, nội dung tài liệu và câu hỏi được gửi tới Claude API khi dựng wiki và trả lời. Model mặc định `claude-opus-5-6` yêu cầu Anthropic lưu dữ liệu 30 ngày; tổ chức cần zero data retention đặt `CLAUDE_MODEL=claude-opus-5-5`. LangSmith tắt theo mặc định; đặt `LANGSMITH_TRACING=true` sẽ gửi cả nội dung tài liệu tới LangSmith. Hãy xác nhận với bộ phận bảo mật trước khi tải tài liệu nội bộ lên.
 
 ## Giới hạn hiện tại
 
 - PDF scan và chữ trong hình, sơ đồ chưa được đọc; hệ thống báo rõ khi gặp.
 - Hai file khác nhau nhưng trùng tên được coi là hai bản của cùng một tài liệu.
-- Tìm kiếm theo từ khoá (không phân biệt dấu) kết hợp Claude mở rộng câu hỏi, chưa dùng embedding.
+- Tìm kiếm theo từ khoá (không phân biệt dấu), kết hợp model mở rộng câu hỏi. Tìm theo ngữ nghĩa có sẵn nhưng tắt; bật bằng `EMBEDDING_MODEL`.
 - Trang con nằm trong thư mục (folder) của Confluence Cloud chưa được lấy; hãy dán link từng trang.
 
 ## Kiểm thử
 
 ```bash
+python3 -m venv .venv && . .venv/bin/activate      # Python 3.12 trở lên
+pip install -r requirements-dev.txt
+docker compose up -d db
 pytest
 ```
 
-Xem giao diện với dữ liệu mẫu, không cần API key: `python -m tests.dev_server`.
+Xem giao diện với dữ liệu mẫu và LLM giả (Node 22 trở lên):
 
-Test dùng LLM giả và máy chủ giả, không cần API key. Test PDF cần font DejaVu (`fonts-dejavu-core`).
+```bash
+(cd web && npm ci && npm run build)
+docker compose up -d db keycloak
+python -m tests.dev_server
+```
+
+Test dùng LLM giả và máy chủ giả. Test PDF cần font DejaVu (`fonts-dejavu-core`).
 
 ## Phát triển với Claude Code
 

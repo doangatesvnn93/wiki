@@ -169,6 +169,15 @@ class WikiBuilder:
                  f"{report.uncovered} đoạn chưa phân được, {report.failed} trang lỗi.")
         return report
 
+    def reset(self) -> int:
+        """Bỏ mọi trang trừ trang BA đã sửa, để lần build sau phân trang và viết lại từ đầu, ví dụ khi đổi model."""
+        self._draft("Đây là lần gọi thử. Viết một câu ngắn bất kỳ.")  # model không chạy được thì dừng trước khi xoá
+        with self.db.connect() as con:
+            removed = con.execute("DELETE FROM pages WHERE NOT locked").rowcount
+            con.execute("""UPDATE chunks SET state='new', skip_reason=NULL
+                           WHERE id NOT IN (SELECT chunk_id FROM page_sources)""")
+        return removed
+
     # --- Bước 0: embedding cho tìm kiếm; hỏng thì wiki vẫn dựng được ---
 
     def _embed(self, state: BuildState) -> dict:

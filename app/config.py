@@ -51,7 +51,7 @@ def load_settings() -> Settings:
     provider = env("LLM_PROVIDER", "ollama").lower()
     if provider not in ("ollama", "claude"):
         raise ValueError(f"LLM_PROVIDER phải là ollama hoặc claude, đang là {provider!r}.")
-    keycloak_url = env("KEYCLOAK_URL", "http://localhost:8080").rstrip("/")
+    keycloak_url = env("KEYCLOAK_URL", "http://localhost:8180").rstrip("/")
     settings = Settings(
         database_url=env("DATABASE_URL", "postgresql://wiki:wiki@localhost:5433/wiki"),
         data_dir=Path(env("DATA_DIR", "data")),
@@ -65,7 +65,7 @@ def load_settings() -> Settings:
         answer_effort=env("ANSWER_EFFORT", "medium"),
         # Ollama trên một máy xử lý lần lượt; chạy song song chỉ làm mỗi trang chậm đi.
         write_workers=int(env("WRITE_WORKERS", "1" if provider == "ollama" else "4")),
-        embedding_model="" if env("EMBEDDING_MODEL").lower() == "off" else env("EMBEDDING_MODEL", "bge-m3"),
+        embedding_model=env("EMBEDDING_MODEL"),
         keycloak_url=keycloak_url,
         keycloak_internal_url=env("KEYCLOAK_INTERNAL_URL", keycloak_url).rstrip("/"),
         keycloak_realm=env("KEYCLOAK_REALM", "wiki"),

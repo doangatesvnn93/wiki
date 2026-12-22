@@ -2,6 +2,7 @@
 
   python -m app.cli ingest <file hoặc thư mục>...
   python -m app.cli build
+  python -m app.cli rebuild        # viết lại mọi trang, trừ trang BA đã sửa; dùng khi đổi model
   python -m app.cli check          # chạy lại bộ kiểm tra trên mọi trang, không gọi model
 """
 import argparse
@@ -14,8 +15,9 @@ from .config import load_settings
 from .db import Database
 from .harness import WikiBuilder
 from .ingest import parse_file, save_document
-from .llm import ClaudeLLM, LLMError
+from .llm import LLMError, create_llm
 from .parsers import ParseError
+from .search import OllamaEmbedder, Search
 from .verify import check_page
 
 
@@ -24,10 +26,11 @@ def main() -> int:
     commands = parser.add_subparsers(dest="command", required=True)
     commands.add_parser("ingest").add_argument("paths", nargs="+", type=Path)
     commands.add_parser("build")
+    commands.add_parser("rebuild")
     commands.add_parser("check")
     args = parser.parse_args()
     settings = load_settings()
-    db = Database(settings.db_path)
+    db = Database(settings.database_url)
 
     if args.command == "ingest":
         files = [f for p in args.paths for f in (sorted(p.rglob("*")) if p.is_dir() else [p])
@@ -45,9 +48,13 @@ def main() -> int:
                 print(f"{f.name}: {exc}", file=sys.stderr)
         return int(failed)
 
-    if args.command == "build":
+    if args.command in ("build", "rebuild"):
         try:
-            return int(WikiBuilder(db, ClaudeLLM(settings.model), settings).build().failed > 0)
+            embedder = OllamaEmbedder(settings.embedding_model, settings.ollama_base_url) if settings.embedding_model else None
+            builder = WikiBuilder(db, create_llm(settings), Search(db, embedder), settings)
+            if args.command == "rebuild":
+                print(f"Bỏ {builder.reset()} trang cũ để viết lại.")
+            return int(builder.build().failed > 0)
         except LLMError as exc:
             print(exc, file=sys.stderr)
             return 1
@@ -57,7 +64,7 @@ def main() -> int:
         slugs = {r["slug"] for r in con.execute("SELECT slug FROM pages")}
         for page in con.execute("SELECT * FROM pages WHERE body<>'' ORDER BY slug").fetchall():
             sources = {c["id"]: f"{c['heading']}\n{c['text']}" for c in con.execute(
-                "SELECT c.* FROM chunks c JOIN page_sources s ON s.chunk_id=c.id WHERE s.page_id=?", (page["id"],))}
+                "SELECT c.* FROM chunks c JOIN page_sources s ON s.chunk_id=c.id WHERE s.page_id=%s", (page["id"],))}
             for issue in check_page(page["body"], sources, slugs):
                 bad += 1
                 print(f"{page['slug']}: {issue}")

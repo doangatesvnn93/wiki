@@ -1,0 +1,110 @@
+{
+  "realm": "wiki",
+  "displayName": "Wiki nghiệp vụ",
+  "enabled": true,
+  "internationalizationEnabled": true,
+  "supportedLocales": [
+    "vi",
+    "en"
+  ],
+  "defaultLocale": "vi",
+  "bruteForceProtected": true,
+  "registrationAllowed": false,
+  "roles": {
+    "realm": [
+      {
+        "name": "viewer",
+        "description": "Hỏi đáp, đọc wiki và tài liệu"
+      },
+      {
+        "name": "editor",
+        "description": "BA / Nghiệp vụ: tải tài liệu, sửa và duyệt trang"
+      },
+      {
+        "name": "admin",
+        "description": "Quản trị wiki"
+      }
+    ]
+  },
+  "clients": [
+    {
+      "clientId": "wiki-web",
+      "name": "Wiki nghiệp vụ",
+      "enabled": true,
+      "publicClient": true,
+      "standardFlowEnabled": true,
+      "implicitFlowEnabled": false,
+      "directAccessGrantsEnabled": false,
+      "redirectUris": [
+        "http://localhost:${WIKI_PORT}/*",
+        "http://localhost:5173/*"
+      ],
+      "webOrigins": [
+        "+"
+      ],
+      "attributes": {
+        "pkce.code.challenge.method": "S256",
+        "post.logout.redirect.uris": "+"
+      }
+    }
+  ],
+  "users": [
+    {
+      "username": "quantri",
+      "enabled": true,
+      "email": "quantri@example.com",
+      "emailVerified": true,
+      "firstName": "Quản",
+      "lastName": "Trị",
+      "credentials": [
+        {
+          "type": "password",
+          "value": "${WIKI_DEV_PASSWORD}",
+          "temporary": false
+        }
+      ],
+      "realmRoles": [
+        "default-roles-wiki",
+        "admin"
+      ]
+    },
+    {
+      "username": "ba",
+      "enabled": true,
+      "email": "ba@example.com",
+      "emailVerified": true,
+      "firstName": "BA",
+      "lastName": "Nghiệp vụ",
+      "credentials": [
+        {
+          "type": "password",
+          "value": "${WIKI_DEV_PASSWORD}",
+          "temporary": false
+        }
+      ],
+      "realmRoles": [
+        "default-roles-wiki",
+        "editor"
+      ]
+    },
+    {
+      "username": "nhanvien",
+      "enabled": true,
+      "email": "nhanvien@example.com",
+      "emailVerified": true,
+      "firstName": "Nhân",
+      "lastName": "Viên",
+      "credentials": [
+        {
+          "type": "password",
+          "value": "${WIKI_DEV_PASSWORD}",
+          "temporary": false
+        }
+      ],
+      "realmRoles": [
+        "default-roles-wiki",
+        "viewer"
+      ]
+    }
+  ]
+}

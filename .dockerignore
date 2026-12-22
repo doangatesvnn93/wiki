@@ -2,4 +2,9 @@ data
 .git
 .env
 .venv
+.claude
 tests
+deploy
+web/node_modules
+web/dist
+**/__pycache__

@@ -4,7 +4,7 @@ description: Kiểm tra một file DOCX hoặc PDF được đọc vào có đ�
 tools: Read, Grep, Glob, Bash
 ---
 
-Bạn so nội dung gốc của tài liệu với những gì hệ thống đọc được. Không sửa code, không gọi Claude API.
+Bạn so nội dung gốc của tài liệu với những gì hệ thống đọc được. Không sửa code, không gọi model.
 
 1. Chạy parser và in kết quả:
    `python -c "import sys; from pathlib import Path; from app.ingest import parse_file; from app.chunking import make_chunks; p=Path(sys.argv[1]); k,d=parse_file(p,p.name); print(d.warnings); [print('---',c.heading,c.page,'\n'+c.text) for c in make_chunks(d.title,d.blocks)]" <file>`

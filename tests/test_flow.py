@@ -1,9 +1,15 @@
 import json
 
 import httpx
+from cryptography.hazmat.primitives.asymmetric import rsa
 from fastapi.testclient import TestClient
 
+from app.config import load_settings
+from app.harness import WikiBuilder
 from app.llm import LLMError
+from app.search import Search
+from tests.conftest import auth
+from tests.fakes import FakeEmbedder
 from tests.samples import make_docx, make_pdf
 from tests.test_parsers import STORAGE
 
@@ -68,7 +74,6 @@ def test_delete_document_removes_its_pages_and_answers(client, upload, tmp_path)
 def test_invented_number_is_repaired_or_held_for_review(client, upload, llm, tmp_path):
     llm.corrupt = 1  # bản sửa sẽ sạch
     upload(make_docx(tmp_path / "a.docx"))
-    client.app.state.worker.settings.__dict__["write_workers"] = 1
     client.work()
     assert all(p["status"] == "published" for p in pages(client).values())
 
@@ -122,16 +127,13 @@ def test_llm_outage_fails_job_and_next_build_resumes(client, upload, llm, tmp_pa
     assert all(p["status"] == "published" for p in pages(client).values())
 
 
-def test_confluence_import(tmp_path, monkeypatch, llm):
-    from app.main import create_app
-    for key, value in dict(DATA_DIR=tmp_path, ADMIN_PASSWORD="matkhau-admin", CONFLUENCE_BASE_URL="https://x.atlassian.net",
-                           CONFLUENCE_EMAIL="a", CONFLUENCE_TOKEN="t").items():
-        monkeypatch.setenv(key, str(value))
+def test_confluence_import(monkeypatch, make_app):
+    for key, value in dict(CONFLUENCE_BASE_URL="https://x.atlassian.net", CONFLUENCE_EMAIL="a", CONFLUENCE_TOKEN="t").items():
+        monkeypatch.setenv(key, value)
     transport = httpx.MockTransport(lambda r: httpx.Response(200, json={
         "id": "5", "title": "Tra soát thẻ", "body": {"storage": {"value": STORAGE}}, "_links": {"webui": "/x"}}))
-    app = create_app(llm, start_worker=False, confluence_transport=transport)
-    with TestClient(app) as c:
-        c.post("/api/login", json={"username": "admin", "password": "matkhau-admin"})
+    app = make_app(confluence_transport=transport)
+    with TestClient(app, headers=auth()) as c:
         c.post("/api/confluence", json={"url": "https://x.atlassian.net/wiki/spaces/A/pages/5/T"})
         while app.state.worker.run_next():
             pass
@@ -150,26 +152,63 @@ def test_unanswered_question_becomes_a_gap(client, upload, tmp_path):
 def test_roles(client, upload, app, tmp_path):
     upload(make_docx(tmp_path / "a.docx"))
     client.work()
-    for name, role in (("xem", "viewer"), ("ba", "editor")):
-        assert client.post("/api/users", json={"username": name, "password": "matkhau-dai", "role": role}).status_code == 200
-    anonymous = TestClient(app)
-    assert anonymous.get("/api/pages").status_code == 401
-    assert anonymous.get("/api/documents/1/file").status_code == 401
-    viewer, ba = TestClient(app), TestClient(app)
-    viewer.post("/api/login", json={"username": "xem", "password": "matkhau-dai"})
-    ba.post("/api/login", json={"username": "ba", "password": "matkhau-dai"})
+    anonymous, viewer, ba = TestClient(app), TestClient(app, headers=auth("viewer")), TestClient(app, headers=auth("editor"))
+    for path in ("/api/pages", "/api/documents/1/file", "/api/me"):
+        assert anonymous.get(path).status_code == 401
+    assert viewer.get("/api/me").json() == {"id": "id-viewer", "username": "viewer", "role": "viewer"}
     assert viewer.get("/api/pages").status_code == 200 and ask(viewer, "hạn mức")[-1]["type"] == "done"
-    for method, path in (("post", "/api/build"), ("delete", "/api/documents/1"), ("get", "/api/gaps"), ("get", "/api/jobs"), ("get", "/api/users")):
+    for method, path in (("post", "/api/build"), ("delete", "/api/documents/1"), ("get", "/api/gaps"), ("get", "/api/jobs")):
         assert getattr(viewer, method)(path).status_code == 403, path
-    assert ba.post("/api/build").status_code == 200 and ba.get("/api/users").status_code == 403
-    # Hội thoại của người này không lộ sang người khác dù trùng mã
-    assert client.app.state.db and not [e for e in ask(ba, "hạn mức") if e["type"] == "error"]
-    uid = next(u["id"] for u in client.get("/api/users").json() if u["username"] == "xem")
-    client.delete(f"/api/users/{uid}")
-    assert viewer.get("/api/pages").status_code == 401
+    assert ba.post("/api/build").status_code == 200
 
 
-def test_login_is_rate_limited(app):
+def test_tokens_that_must_be_rejected(app):
+    other_key = rsa.generate_private_key(public_exponent=65537, key_size=2048)
     c = TestClient(app)
-    codes = [c.post("/api/login", json={"username": "admin", "password": "sai"}).status_code for _ in range(11)]
-    assert codes == [401] * 10 + [429]
+    for case, status in ((dict(exp=1), 401), (dict(iss="http://evil/realms/wiki"), 401), (dict(azp="app-khac"), 401),
+                         (dict(typ="ID"), 401), (dict(key=other_key), 401), (dict(role=None), 403)):
+        assert c.get("/api/me", headers=auth(**case)).status_code == status, case
+    assert c.get("/api/me", headers={"Authorization": "Bearer rac"}).status_code == 401
+
+
+def test_history_is_private_to_each_user(client, upload, app, llm, tmp_path):
+    upload(make_docx(tmp_path / "a.docx"))
+    client.work()
+    ask(client, "hạn mức bí mật")
+    llm.calls.clear()
+    ask(TestClient(app, headers=auth("viewer")), "hạn mức")  # trùng mã hội thoại
+    assert all("bí mật" not in prompt for _, prompt in llm.calls)
+
+
+def test_semantic_search_finds_synonyms_and_survives_outage(make_app, tmp_path):
+    embedder = FakeEmbedder()
+    app = make_app(embedder=embedder)
+    with TestClient(app, headers=auth()) as c:
+        with open(make_docx(tmp_path / "a.docx"), "rb") as f:
+            c.post("/api/documents", files={"file": ("a.docx", f)})
+        while app.state.worker.run_next():
+            pass
+        assert ask(c, "trần")[-1]["answered"]  # chữ "trần" không có trong tài liệu
+        embedder.query = lambda _: 1 / 0
+        assert ask(c, "hạn mức")[-1]["answered"]
+
+
+def test_long_sources_are_split_not_cut(client, upload, llm, tmp_path):
+    llm.max_chars = 150
+    upload(make_docx(tmp_path / "a.docx"))
+    client.work()
+    drafts = [p for name, p in llm.calls if name == "Draft"]
+    assert len(drafts) == 2 and all(p["status"] == "published" for p in pages(client).values())
+    assert [e for e in ask(client, "hạn mức") if e["type"] == "done"]
+
+
+def test_reset_rewrites_everything_but_manual_edits(client, upload, app, llm, tmp_path):
+    upload(make_docx(tmp_path / "a.docx"))
+    client.work()
+    client.put("/api/pages/han-muc-chuyen-khoan", json={"body": "Bản của BA."})
+    builder = WikiBuilder(app.state.db, llm, Search(app.state.db, None), load_settings())
+    assert builder.reset() == 1
+    assert list(pages(client)) == ["han-muc-chuyen-khoan"]
+    builder.build()
+    assert pages(client)["quy-trinh-nang-han-muc"]["status"] == "published"
+    assert client.get("/api/pages/han-muc-chuyen-khoan").json()["body"] == "Bản của BA."

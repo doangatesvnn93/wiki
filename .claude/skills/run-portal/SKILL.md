@@ -1,31 +1,30 @@
 ---
 name: run-portal
-description: Chạy portal wiki trên máy để xem hoặc kiểm tra thay đổi, với LLM giả hoặc với Claude thật.
+description: Chạy portal wiki trên máy để xem hoặc kiểm tra thay đổi, với LLM giả hoặc với model thật (Ollama, Claude).
 ---
 
 # Chạy portal
 
-Lần đầu: `python3 -m venv .venv && .venv/bin/pip install -r requirements-dev.txt`
-
 ## LLM giả (mặc định khi kiểm tra code)
 
-Không cần API key, không tốn tiền, có sẵn hai tài liệu mẫu:
+Không cần Ollama hay API key, có sẵn hai tài liệu mẫu:
 
 ```bash
+python3 -m venv .venv && .venv/bin/pip install -r requirements-dev.txt   # lần đầu
+(cd web && npm ci && npm run build)                                      # lần đầu và sau khi sửa web/
+docker compose up -d db keycloak
 .venv/bin/python -m tests.dev_server
 ```
 
-Chạy nền, đợi `curl -s http://127.0.0.1:8123/healthz` trả về `{"ok":true}`. Đăng nhập `admin` / `matkhau-admin`. LLM giả chép lại nguyên văn đoạn nguồn, nên không dùng nó để đánh giá chất lượng câu trả lời.
+Chạy nền, đợi `curl -s http://localhost:8000/healthz` trả về `{"ok":true}`. Mở bằng `localhost`, không dùng `127.0.0.1`, vì Keycloak chỉ cho quay về `localhost`. Đăng nhập `ba`, `nhanvien` hoặc `quantri`, mật khẩu `wiki-local`. LLM giả chép lại nguyên văn đoạn nguồn, nên không dùng nó để đánh giá chất lượng câu trả lời.
 
-## Claude thật
-
-Tốn tiền và gửi nội dung tài liệu ra ngoài, nên chỉ chạy khi người dùng yêu cầu. Cần `.env` có `ANTHROPIC_API_KEY`. Kiểm tra biến đã được điền mà không in giá trị: `grep -c '^ANTHROPIC_API_KEY=.' .env`
+## Model thật
 
 ```bash
 docker compose up --build -d
 docker compose logs -f wiki
 ```
 
-Portal ở http://localhost:8000. Nếu `ADMIN_PASSWORD` để trống, mật khẩu nằm trong log lần chạy đầu. Dữ liệu ở volume `wiki-data`; `docker compose down -v` xoá sạch nó, không chạy khi chưa được đồng ý.
+Với `LLM_PROVIDER=ollama`: kiểm tra `ollama list` có đúng model trong `.env`. Với `claude`: tốn tiền và gửi nội dung tài liệu ra ngoài, nên chỉ chạy khi người dùng yêu cầu; kiểm tra key đã được điền mà không in giá trị bằng `grep -c '^ANTHROPIC_API_KEY=.' .env`.
 
-Tắt tiến trình bạn đã bật khi xong.
+Dữ liệu ở volume `db-data` và `wiki-files`; `docker compose down -v` xoá sạch chúng, không chạy khi chưa được đồng ý. Tắt tiến trình bạn đã bật khi xong.
