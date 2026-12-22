@@ -1,0 +1,65 @@
+"""LLM giả, xác định trước: đủ để chạy thật toàn bộ luồng mà không cần API key."""
+import re
+
+from app.db import slugify
+from app.harness import Draft, Plan, PlannedPage, SkippedChunk
+from app.llm import Citation, Text
+from app.qa import Queries
+
+DOAN = re.compile(r'<doan id="(\d+)" muc="([^"]*)">\n(.*?)\n</doan>', re.S)
+
+
+class FakeLLM:
+    """Mỗi mục cấp 1 thành một trang; thân trang chép lại đoạn nguồn kèm trích dẫn."""
+
+    def __init__(self):
+        self.calls = []
+        self.forget: set[int] = set()   # chunk cố tình bỏ sót khi phân trang
+        self.corrupt = 0                # số bản nháp đầu bị chèn số bịa
+
+    def structured(self, system, prompt, schema, effort):
+        self.calls.append((schema.__name__, prompt))
+        if schema is Queries:
+            return Queries(queries=[prompt.split("Câu hỏi: ")[-1]])
+        chunks = [(int(i), h, t) for i, h, t in DOAN.findall(prompt)]
+        if schema is Plan:
+            groups, skipped = {}, []
+            for i, heading, text in chunks:
+                if i in self.forget:
+                    continue
+                parts = heading.split(" > ")
+                if len(parts) == 1:
+                    skipped.append(SkippedChunk(chunk_id=i, reason="Trang bìa"))
+                    continue
+                groups.setdefault(re.sub(r"^[\d.]+\s*", "", parts[1]), []).append(i)
+            return Plan(skipped=skipped, pages=[PlannedPage(
+                slug=slugify(t), title=t, category="Quy định", summary=f"Thông tin về {t}", chunk_ids=ids)
+                for t, ids in groups.items()])
+        body = "\n\n".join(self._cite(text, i) for i, _, text in chunks)
+        if self.corrupt:
+            self.corrupt -= 1
+            body += f"\n\nPhí là 987654 đồng [#{chunks[0][0]}]."
+        return Draft(body="## Nội dung\n\n" + body)
+
+    @staticmethod
+    def _cite(text, i):
+        out = []
+        for part in text.split("\n\n"):
+            if part.startswith("|"):
+                lines = part.split("\n")
+                out.append("\n".join(lines[:2] + [l[:-2] + f" [#{i}] |" for l in lines[2:]]))
+            else:
+                out.append(f"{part} [#{i}]")
+        return "\n\n".join(out)
+
+    def answer(self, system, history, sources, question, effort):
+        self.calls.append(("answer", question))
+        if "thời tiết" in question:
+            yield Text("Tài liệu chưa có thông tin này.")
+            return
+        index = next((i for i, s in enumerate(sources) if not s.title.startswith("Wiki:")), 0)
+        yield Text("Theo tài liệu: ")
+        yield Text(sources[index].text)
+        yield Citation(index, sources[index].text[:80])
+        yield Text("\n\nXem thêm trên wiki.")
+        yield Citation(0, sources[0].text[:80])

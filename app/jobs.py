@@ -1,0 +1,96 @@
+"""Hàng đợi việc nền trong SQLite, một luồng xử lý. Việc dở dang được chạy lại khi khởi động."""
+import json
+import logging
+import threading
+
+from .config import Settings
+from .db import Database
+from .harness import WikiBuilder
+from .ingest import save_document
+from .llm import LLM, LLMError
+from .parsers import ParseError
+from .parsers.confluence import ConfluenceClient, parse_storage
+
+logger = logging.getLogger(__name__)
+
+
+class Worker:
+    def __init__(self, db: Database, llm: LLM, settings: Settings, confluence_transport=None):
+        self.db, self.llm, self.settings = db, llm, settings
+        self.confluence_transport = confluence_transport
+        self._wake, self._stop = threading.Event(), threading.Event()
+        self._thread: threading.Thread | None = None
+
+    def start(self) -> None:
+        with self.db.connect() as con:
+            con.execute("UPDATE jobs SET status='queued' WHERE status='running'")
+        self._thread = threading.Thread(target=self._loop, name="worker", daemon=True)
+        self._thread.start()
+
+    def stop(self) -> None:
+        self._stop.set()
+        self._wake.set()
+
+    def enqueue(self, kind: str, user: str, payload: dict | None = None) -> int:
+        with self.db.connect() as con:
+            con.execute("BEGIN IMMEDIATE")
+            waiting = con.execute("SELECT id FROM jobs WHERE kind='build' AND status='queued'").fetchone()
+            if kind == "build" and waiting:  # một lần build xử lý mọi thay đổi đang chờ
+                return waiting["id"]
+            job_id = con.execute("INSERT INTO jobs (kind, payload, created_by) VALUES (?,?,?)",
+                                 (kind, json.dumps(payload or {}), user)).lastrowid
+        self._wake.set()
+        return job_id
+
+    def _loop(self) -> None:
+        while not self._stop.is_set():
+            if not self.run_next():
+                self._wake.wait(5)
+                self._wake.clear()
+
+    def run_next(self) -> bool:
+        with self.db.connect() as con:
+            con.execute("BEGIN IMMEDIATE")
+            job = con.execute("SELECT * FROM jobs WHERE status='queued' ORDER BY id LIMIT 1").fetchone()
+            if not job:
+                return False
+            con.execute("UPDATE jobs SET status='running' WHERE id=?", (job["id"],))
+
+        def log(line: str) -> None:
+            with self.db.connect() as con:
+                con.execute("UPDATE jobs SET log = log || ? WHERE id=?", (line + "\n", job["id"]))
+
+        status = "done"
+        try:
+            if job["kind"] == "build":
+                report = WikiBuilder(self.db, self.llm, self.settings, log).build()
+                if report.failed:
+                    status = "failed"
+            else:
+                self._confluence(json.loads(job["payload"]), job["created_by"], log)
+        except (ParseError, LLMError) as exc:
+            status = "failed"
+            log(str(exc))
+        except Exception:
+            status = "failed"
+            logger.exception("Job %s lỗi", job["id"])
+            log("Lỗi không mong muốn, xem log máy chủ.")
+        with self.db.connect() as con:
+            con.execute("UPDATE jobs SET status=?, finished_at=datetime('now') WHERE id=?", (status, job["id"]))
+        return True
+
+    def _confluence(self, payload: dict, user: str, log) -> None:
+        client = ConfluenceClient(self.settings, self.confluence_transport)
+        saved = 0
+        try:
+            for page in client.tree(client.resolve(payload["url"]), payload.get("children", False)):
+                try:
+                    save_document(self.db, parse_storage(page), source_type="confluence", source_ref=page.id,
+                                  source_url=page.url, user=user)
+                    saved += 1
+                    log(f"Đã lấy: {page.title}")
+                except ParseError as exc:  # trang mục lục trống không được làm hỏng cả cây
+                    log(f"Bỏ qua “{page.title}”: {exc}")
+        finally:
+            if saved:
+                self.enqueue("build", user)

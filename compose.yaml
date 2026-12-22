@@ -1,0 +1,9 @@
+services:
+  wiki:
+    build: .
+    env_file: .env
+    ports: ["8000:8000"]
+    volumes: ["wiki-data:/data"]
+    restart: unless-stopped
+volumes:
+  wiki-data:
