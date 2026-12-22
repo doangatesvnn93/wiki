@@ -1,7 +1,5 @@
 """Hỏi đáp: mở rộng câu hỏi -> tìm trên wiki và tài liệu gốc -> trả lời kèm trích dẫn."""
 import json
-import re
-from collections import defaultdict
 from collections.abc import Iterator
 from typing import TypedDict
 
@@ -10,12 +8,11 @@ from langgraph.graph import END, START, StateGraph
 from pydantic import BaseModel, ConfigDict
 
 from .config import Settings
-from .db import Database, fold
+from .db import Database
 from .llm import LLM, Citation, LLMError, Source, Text
+from .search import Search
 from .verify import CITE, LINK
 
-STOPWORDS = set("la va cua cho cac nhung mot co khong duoc trong khi thi ma nay do voi tu den o ve bi nhu the nao "
-                "gi ai sao toi ban minh hay hoac se da dang can phai neu bao nhieu lam".split())
 PAGE_LIMIT, CHUNK_LIMIT, HISTORY_TURNS = 4, 12, 5
 
 EXPAND_SYSTEM = """Bạn viết truy vấn tìm kiếm cho kho tài liệu nghiệp vụ tiếng Việt. Từ câu hỏi (và hội thoại trước đó \
@@ -36,29 +33,6 @@ class Queries(BaseModel):
     queries: list[str]
 
 
-def match_expression(query: str) -> str:
-    """Tiếng Việt tách theo âm tiết, nên thêm cụm hai âm tiết ("han muc") để tăng độ chính xác."""
-    words = re.findall(r"[a-z0-9]+", fold(query))
-    terms = {f'"{w}"' for w in words if w not in STOPWORDS and (len(w) > 1 or w.isdigit())}
-    terms |= {f'"{a} {b}"' for a, b in zip(words, words[1:]) if not (a in STOPWORDS and b in STOPWORDS)}
-    return " OR ".join(sorted(terms))
-
-
-def search(con, table: str, queries: list[str], limit: int) -> list[int]:
-    """Gộp thứ hạng BM25 của nhiều truy vấn (reciprocal rank fusion)."""
-    assert table in ("chunk_fts", "page_fts")
-    scores: dict[int, float] = defaultdict(float)
-    for query in queries:
-        expression = match_expression(query)
-        if not expression:
-            continue
-        rows = con.execute(f"SELECT rowid FROM {table} WHERE {table} MATCH ? ORDER BY rank LIMIT ?",
-                           (expression, limit * 2))
-        for rank, row in enumerate(rows):
-            scores[row["rowid"]] += 1 / (60 + rank)
-    return sorted(scores, key=lambda i: -scores[i])[:limit]
-
-
 class AskState(TypedDict, total=False):
     question: str
     history: list[tuple[str, str]]
@@ -68,31 +42,41 @@ class AskState(TypedDict, total=False):
 
 
 class Assistant:
-    def __init__(self, db: Database, llm: LLM, settings: Settings):
-        self.db, self.llm, self.settings = db, llm, settings
+    def __init__(self, db: Database, llm: LLM, search: Search, settings: Settings):
+        self.db, self.llm, self.search, self.settings = db, llm, search, settings
         self.graph = self._graph()
 
     def retrieve(self, queries: list[str]) -> tuple[list[Source], list[dict]]:
         """Nguồn cho model, và thông tin hiển thị tương ứng từng nguồn."""
-        sources, refs = [], []
+        chunk_ids, page_ids = self.search.chunks(queries, CHUNK_LIMIT), self.search.pages(queries, PAGE_LIMIT)
+        found: list[tuple[Source, dict]] = []
         with self.db.connect() as con:
-            for page_id in search(con, "page_fts", queries, PAGE_LIMIT):
-                page = con.execute("SELECT slug, title, body FROM pages WHERE id=?", (page_id,)).fetchone()
-                body = LINK.sub(lambda m: m[2] or m[1], CITE.sub("", page["body"]))
-                sources.append(Source(f"Wiki: {page['title']}", body))
-                refs.append({"source": "page", "slug": page["slug"], "title": page["title"]})
-            for chunk_id in search(con, "chunk_fts", queries, CHUNK_LIMIT):
+            for chunk_id in chunk_ids:
                 c = con.execute("""SELECT c.*, d.title FROM chunks c JOIN documents d ON d.id=c.document_id
-                                   WHERE c.id=?""", (chunk_id,)).fetchone()
-                sources.append(Source(c["heading"], c["text"]))
-                refs.append({"source": "chunk", "id": c["id"], "document_id": c["document_id"], "title": c["title"],
-                             "heading": c["heading"], "page": c["page"]})
+                                   WHERE c.id=%s""", (chunk_id,)).fetchone()
+                if c:
+                    found.append((Source(c["heading"], c["text"]), {
+                        "source": "chunk", "id": c["id"], "document_id": c["document_id"], "title": c["title"],
+                        "heading": c["heading"], "page": c["page"]}))
+            for page_id in page_ids:
+                page = con.execute("SELECT slug, title, body FROM pages WHERE id=%s", (page_id,)).fetchone()
+                if page:
+                    body = LINK.sub(lambda m: m[2] or m[1], CITE.sub("", page["body"]))
+                    found.append((Source(f"Wiki: {page['title']}", body),
+                                  {"source": "page", "slug": page["slug"], "title": page["title"]}))
+        # Đoạn gốc trước, trang wiki sau; nguồn không vừa một lần gọi thì bỏ cả nguồn, không cắt giữa chừng.
+        sources, refs, size = [], [], 0
+        for source, ref in found:
+            if size + len(source.text) <= self.llm.max_chars:
+                sources.append(source)
+                refs.append(ref)
+                size += len(source.text)
         return sources, refs
 
-    def _history(self, conversation: str, user_id: int) -> list[tuple[str, str]]:
+    def _history(self, conversation: str, user_id: str) -> list[tuple[str, str]]:
         with self.db.connect() as con:
-            rows = con.execute("""SELECT question, answer FROM questions WHERE conversation=? AND user_id=?
-                                  ORDER BY id DESC LIMIT ?""", (conversation, user_id, HISTORY_TURNS)).fetchall()
+            rows = con.execute("""SELECT question, answer FROM questions WHERE conversation=%s AND user_id=%s
+                                  ORDER BY id DESC LIMIT %s""", (conversation, user_id, HISTORY_TURNS)).fetchall()
         return [(r["question"], r["answer"]) for r in reversed(rows)]
 
     # --- Đồ thị: expand -> retrieve -> answer | no_source ---
@@ -136,7 +120,7 @@ class Assistant:
                 write({"type": "cite", "n": number, "quote": event.quote, **refs[event.source_index]})
         return {}
 
-    def ask(self, question: str, conversation: str, user_id: int) -> Iterator[dict]:
+    def ask(self, question: str, conversation: str, user_id: str, username: str) -> Iterator[dict]:
         """Sinh sự kiện cho giao diện: text, cite, done, error."""
         answer, citations = "", []
         try:
@@ -155,8 +139,8 @@ class Assistant:
             return
         with self.db.connect() as con:
             # Câu trả lời không trích được nguồn nào nghĩa là tài liệu còn thiếu: BA thấy ở mục "Còn thiếu".
-            qid = con.execute("""INSERT INTO questions (conversation, user_id, question, answer, citations, answered)
-                                 VALUES (?,?,?,?,?,?)""",
-                              (conversation, user_id, question, answer, json.dumps(citations, ensure_ascii=False),
-                               int(bool(citations)))).lastrowid
+            qid = con.execute("""INSERT INTO questions (conversation, user_id, username, question, answer, citations,
+                                 answered) VALUES (%s,%s,%s,%s,%s,%s,%s) RETURNING id""",
+                              (conversation, user_id, username, question, answer, json.dumps(citations, ensure_ascii=False),
+                               bool(citations))).fetchone()["id"]
         yield {"type": "done", "id": qid, "answered": bool(citations)}

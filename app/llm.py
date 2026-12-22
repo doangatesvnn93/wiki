@@ -1,13 +1,23 @@
-"""Mọi lời gọi tới Claude nằm ở đây, qua LangChain. Phần còn lại của app chỉ dùng giao diện LLM."""
+"""Mọi lời gọi tới LLM nằm ở đây, qua LangChain. Phần còn lại của app chỉ dùng giao diện LLM.
+
+Chọn nhà cung cấp bằng LLM_PROVIDER: "ollama" (chạy trên máy) hoặc "claude".
+"""
 import os
-from collections.abc import Iterator
+import re
+from collections.abc import Iterable, Iterator
 from dataclasses import dataclass
 from typing import Protocol, TypeVar
 
 import anthropic
+import httpx
+import ollama
 import pydantic
 from langchain_anthropic import ChatAnthropic
 from langchain_core.messages import AIMessage, HumanMessage, SystemMessage
+from langchain_ollama import ChatOllama
+
+from .config import Settings
+from .search import fold
 
 T = TypeVar("T", bound=pydantic.BaseModel)
 
@@ -38,6 +48,8 @@ class Citation:
 
 
 class LLM(Protocol):
+    max_chars: int  # lượng chữ nguồn tối đa cho một lần gọi
+
     def structured(self, system: str, prompt: str, schema: type[T], effort: str) -> T: ...
 
     def answer(self, system: str, history: list[tuple[str, str]], sources: list[Source],
@@ -55,6 +67,8 @@ def _readable(exc: anthropic.APIError) -> LLMError:
 
 
 class ClaudeLLM:
+    max_chars = 200_000
+
     def __init__(self, model: str):
         self.model = model
 
@@ -114,3 +128,98 @@ class ClaudeLLM:
             raise LLMError("Claude từ chối trả lời câu hỏi này.")
         if stop == "max_tokens":
             yield Text("\n\n_(Câu trả lời bị cắt vì quá dài.)_")
+
+
+OLLAMA_CITE_RULE = """
+
+Mỗi tài liệu có một số thứ tự. Sau mỗi ý, ghi số của tài liệu chứa ý đó trong ngoặc vuông, ví dụ: Duyệt trong 2 ngày \
+[3]. Chỉ dùng số có trong danh sách tài liệu. Không tự lập mục lục nguồn ở cuối."""
+
+
+class OllamaLLM:
+    def __init__(self, model: str, base_url: str, num_ctx: int):
+        self.model, self.base_url, self.num_ctx = model, base_url, num_ctx
+        # Ollama tự cắt bỏ phần đầu của prompt dài quá num_ctx mà không báo lỗi, nên phải chặn từ trước.
+        # Tiếng Việt tốn khoảng 1 token cho 2 ký tự; một nửa cửa sổ dành cho chỉ dẫn, danh sách trang và câu trả lời.
+        self.max_chars = num_ctx
+
+    def _chat(self) -> ChatOllama:
+        return ChatOllama(model=self.model, base_url=self.base_url, num_ctx=self.num_ctx, num_predict=self.num_ctx // 3,
+                          temperature=0.1, reasoning=False, client_kwargs={"timeout": 900})
+
+    def _readable(self, exc: Exception) -> LLMError:
+        if isinstance(exc, ollama.ResponseError):
+            if exc.status_code == 404:
+                return LLMError(f"Ollama chưa có model {self.model}. Chạy: ollama pull {self.model}")
+            return LLMError(f"Ollama báo lỗi: {exc.error}")
+        if isinstance(exc, httpx.TimeoutException):
+            return LLMError("Ollama trả lời quá lâu. Hãy thử lại, hoặc dùng model nhỏ hơn.")
+        return LLMError(f"Không kết nối được Ollama tại {self.base_url}. Kiểm tra Ollama đã chạy chưa.")
+
+    def structured(self, system, prompt, schema, effort):
+        runnable = self._chat().with_structured_output(schema, method="json_schema", include_raw=True)
+        for _ in range(2):
+            try:
+                result = runnable.invoke([SystemMessage(system), HumanMessage(prompt)])
+            except (ollama.ResponseError, httpx.HTTPError, ConnectionError) as exc:
+                raise self._readable(exc) from exc
+            if result["parsed"] is not None:
+                return result["parsed"]
+        raise LLMError(f"{self.model} không trả về kết quả đúng cấu trúc.")
+
+    def answer(self, system, history, sources, question, effort):
+        documents = "\n\n".join(f"[{i}] {s.title}\n{s.text}" for i, s in enumerate(sources, 1))
+        messages = [SystemMessage(system + OLLAMA_CITE_RULE)]
+        for asked, answered in history[-2:]:  # cửa sổ ngữ cảnh nhỏ
+            messages += [HumanMessage(asked), AIMessage(answered[:1500])]
+        messages.append(HumanMessage(f"<tai_lieu>\n{documents}\n</tai_lieu>\n\nCâu hỏi: {question}"))
+        try:
+            yield from parse_markers((str(chunk.content) for chunk in self._chat().stream(messages)), sources)
+        except (ollama.ResponseError, httpx.HTTPError, ConnectionError) as exc:
+            raise self._readable(exc) from exc
+
+
+MARKER = re.compile(r"\s*\[(\d{1,3}(?:\s*,\s*\d{1,3})*)\]")
+PARTIAL = re.compile(r"\s*(\[[\d\s,]*)?$")  # đuôi có thể là phần đầu của một dấu [3]
+
+
+def parse_markers(pieces: Iterable[str], sources: list[Source]) -> Iterator[Text | Citation]:
+    """Đổi dấu [3] trong luồng chữ thành Citation. Số không có trong danh sách nguồn bị bỏ."""
+    pending, sentence = "", ""
+
+    def release(text: str) -> Iterator[Text]:
+        nonlocal sentence
+        if text:
+            sentence = (sentence + text)[-600:]
+            yield Text(text)
+
+    def consume(final: bool) -> Iterator[Text | Citation]:
+        nonlocal pending
+        while match := MARKER.search(pending):
+            yield from release(pending[:match.start()])
+            pending = pending[match.end():]
+            for number in map(int, match[1].split(",")):
+                if 1 <= number <= len(sources):
+                    yield Citation(number - 1, closest_passage(sentence, sources[number - 1].text))
+        cut = len(pending) if final else PARTIAL.search(pending).start()
+        yield from release(pending[:cut])
+        pending = pending[cut:]
+
+    for piece in pieces:
+        pending += piece
+        yield from consume(final=False)
+    yield from consume(final=True)
+
+
+def closest_passage(claim: str, text: str) -> str:
+    """Câu hoặc dòng trong nguồn trùng nhiều chữ nhất với ý vừa viết. Claude tự trả về đoạn trích, Ollama thì không."""
+    claim = re.split(r"(?<=[.!?])\s|\n", claim.strip())[-1]
+    words = set(fold(claim).split())
+    parts = [p.strip() for p in re.split(r"(?<=[.!?;])\s+|\n+", text) if len(p.strip()) > 3] or [text]
+    return max(parts, key=lambda p: len(words & set(fold(p).split())) / (5 + len(fold(p).split())))
+
+
+def create_llm(settings: Settings) -> LLM:
+    if settings.llm_provider == "claude":
+        return ClaudeLLM(settings.claude_model)
+    return OllamaLLM(settings.ollama_model, settings.ollama_base_url, settings.ollama_num_ctx)

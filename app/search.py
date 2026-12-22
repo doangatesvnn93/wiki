@@ -1,0 +1,135 @@
+"""Tìm kiếm kết hợp: từ khoá không phân biệt dấu (PostgreSQL FTS) và ngữ nghĩa (pgvector)."""
+import logging
+import re
+import threading
+import unicodedata
+from collections import defaultdict
+from typing import Protocol
+
+from .db import Database
+
+logger = logging.getLogger(__name__)
+
+STOPWORDS = set("la va cua cho cac nhung mot co khong duoc trong khi thi ma nay do voi tu den o ve bi nhu the nao "
+                "gi ai sao toi ban minh hay hoac se da dang can phai neu bao nhieu lam".split())
+DIMENSIONS = 1024  # bge-m3; đổi sang model khác số chiều cần migration cho cột embedding
+EMBED_BATCH = 32
+
+
+class Embedder(Protocol):
+    name: str
+
+    def documents(self, texts: list[str]) -> list[list[float]]: ...
+
+    def query(self, text: str) -> list[float]: ...
+
+
+class OllamaEmbedder:
+    def __init__(self, model: str, base_url: str):
+        from langchain_ollama import OllamaEmbeddings
+        self.name = model
+        self._client = OllamaEmbeddings(model=model, base_url=base_url, client_kwargs={"timeout": 120})
+
+    def documents(self, texts):
+        return self._client.embed_documents(texts)
+
+    def query(self, text):
+        return self._client.embed_query(text)
+
+
+def fold(text: str) -> str:
+    """Bỏ dấu, viết thường, chỉ giữ chữ và số: 'Hạn mức Đỏ 5.000' -> 'han muc do 5 000'."""
+    text = unicodedata.normalize("NFD", text.lower()).replace("đ", "d")
+    return " ".join(re.findall(r"[a-z0-9]+", "".join(c for c in text if not unicodedata.combining(c))))
+
+
+def slugify(text: str) -> str:
+    return fold(text).replace(" ", "-")[:80].strip("-") or "trang"
+
+
+def terms(query: str) -> list[str]:
+    """Tiếng Việt tách theo âm tiết, nên thêm cụm hai âm tiết ("han <-> muc") để tăng độ chính xác."""
+    words = fold(query).split()
+    singles = {w for w in words if w not in STOPWORDS and (len(w) > 1 or w.isdigit())}
+    pairs = {f"{a} <-> {b}" for a, b in zip(words, words[1:]) if not (a in STOPWORDS and b in STOPWORDS)}
+    return sorted(singles | pairs)
+
+
+def keyword_search(con, table: str, query: str, limit: int) -> list[int]:
+    """Cộng độ hiếm (IDF) của các từ khớp, giảm nhẹ theo độ dài. PostgreSQL không có sẵn IDF trong ts_rank."""
+    assert table in ("chunks", "pages")
+    wanted = terms(query)
+    if not wanted:
+        return []
+    rows = con.execute(f"""
+        WITH hits AS MATERIALIZED (
+          SELECT t.term, c.id, length(c.fts) AS len FROM unnest(%s::text[]) AS t(term)
+          JOIN {table} c ON c.fts @@ to_tsquery('simple', t.term)),
+        idf AS (SELECT term, ln(1 + (SELECT count(*) FROM {table})::float / count(*)) AS w FROM hits GROUP BY term)
+        SELECT id FROM hits JOIN idf USING (term) GROUP BY id, len
+        ORDER BY sum(w) / (1 + ln(1 + len / 100.0)) DESC, id LIMIT %s""", (wanted, limit))
+    return [r["id"] for r in rows]
+
+
+class Search:
+    def __init__(self, db: Database, embedder: Embedder | None):
+        self.db, self.embedder = db, embedder
+        self._lock = threading.Lock()
+
+    def index_missing(self) -> int:
+        """Tính vector cho các đoạn chưa có, hoặc có từ model cũ. Trả về số đoạn đã tính."""
+        if not self.embedder:
+            return 0
+        done = 0
+        with self._lock:
+            while True:
+                with self.db.connect() as con:
+                    rows = con.execute("""SELECT id, heading, text FROM chunks WHERE embed_model IS DISTINCT FROM %s
+                                          ORDER BY id LIMIT %s""", (self.embedder.name, EMBED_BATCH)).fetchall()
+                if not rows:
+                    return done
+                vectors = self.embedder.documents([f"{r['heading']}\n{r['text']}" for r in rows])
+                if any(len(v) != DIMENSIONS for v in vectors):
+                    raise ValueError(f"Model embedding {self.embedder.name} không trả về {DIMENSIONS} chiều.")
+                with self.db.connect() as con:
+                    con.cursor().executemany("UPDATE chunks SET embedding=%s::vector, embed_model=%s WHERE id=%s",
+                                             [(str(v), self.embedder.name, r["id"]) for v, r in zip(vectors, rows)])
+                done += len(rows)
+
+    def _semantic(self, con, vector: list[float], limit: int) -> list[int]:
+        rows = con.execute("""SELECT id FROM chunks WHERE embed_model=%s
+                              ORDER BY embedding <=> %s::vector LIMIT %s""", (self.embedder.name, str(vector), limit))
+        return [r["id"] for r in rows]
+
+    def chunks(self, queries: list[str], limit: int) -> list[int]:
+        """Gộp thứ hạng của mọi truy vấn và cả hai cách tìm (reciprocal rank fusion)."""
+        vectors = []
+        if self.embedder:
+            try:
+                vectors = [self.embedder.query(q) for q in queries]
+            except Exception as exc:  # embedding hỏng thì vẫn trả lời được bằng từ khoá
+                logger.warning("Không tính được embedding cho câu hỏi: %s", exc)
+        with self.db.connect() as con:
+            rankings = [keyword_search(con, "chunks", q, limit * 2) for q in queries]
+            rankings += [self._semantic(con, v, limit * 2) for v in vectors]
+        return fuse(rankings, limit)
+
+    def pages(self, queries: list[str], limit: int) -> list[int]:
+        with self.db.connect() as con:
+            return fuse([keyword_search(con, "pages", q, limit * 2) for q in queries], limit)
+
+
+def fuse(rankings: list[list[int]], limit: int) -> list[int]:
+    scores: dict[int, float] = defaultdict(float)
+    for ranking in rankings:
+        for rank, item in enumerate(ranking):
+            scores[item] += 1 / (60 + rank)
+    return sorted(scores, key=lambda i: (-scores[i], i))[:limit]
+
+
+def index_page(con, page_id: int) -> None:
+    """Chỉ trang đã xuất bản mới tìm được."""
+    page = con.execute("SELECT * FROM pages WHERE id=%s", (page_id,)).fetchone()
+    if page:
+        text = fold(f"{page['title']}\n{page['summary']}\n{page['body']}") if page["status"] == "published" else ""
+        con.execute("UPDATE pages SET fts=to_tsvector('simple', %s) WHERE id=%s", (text, page_id))

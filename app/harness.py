@@ -14,11 +14,11 @@ from langgraph.types import Send
 from pydantic import BaseModel, ConfigDict
 
 from .config import Settings
-from .db import Database, index_page, slugify
+from .db import Database
 from .llm import LLM, LLMError
+from .search import Search, index_page, slugify
 from .verify import check_page
 
-PLAN_BATCH_CHARS = 200_000
 CATEGORIES = ["Quy trình", "Quy định", "Sản phẩm", "Hệ thống", "Biểu mẫu", "Thuật ngữ", "Khác"]
 
 RULES = """Bạn xây wiki nội bộ từ tài liệu nghiệp vụ của doanh nghiệp. Viết tiếng Việt, giữ nguyên thuật ngữ, mã, tên \
@@ -98,7 +98,7 @@ class BuildState(TypedDict, total=False):
 
 class PageState(TypedDict, total=False):
     page: dict
-    prompt: str
+    prompts: list[str]         # nhiều hơn một khi nguồn vượt quá một lần gọi
     sources: dict[int, str]
     slugs: set[str]
     body: str
@@ -118,22 +118,24 @@ def _render(chunks) -> str:
 class WikiBuilder:
     """Hai đồ thị LangGraph.
 
-    build: load -> plan (lặp theo lô, hỏi lại đoạn bị sót) -> clean -> page (mỗi trang một nhánh song song)
+    build: embed -> load -> plan (lặp theo lô, hỏi lại đoạn bị sót) -> clean -> page (mỗi trang một nhánh song song)
     page:  write -> check -> [repair -> check] -> save
     """
 
-    def __init__(self, db: Database, llm: LLM, settings: Settings, log: Callable[[str], None] = print):
-        self.db, self.llm, self.settings, self.log = db, llm, settings, log
+    def __init__(self, db: Database, llm: LLM, search: Search, settings: Settings, log: Callable[[str], None] = print):
+        self.db, self.llm, self.search, self.settings, self.log = db, llm, search, settings, log
         self.page_graph = self._page_graph()
         self.graph = self._build_graph()
 
     def _build_graph(self):
         g = StateGraph(BuildState)
+        g.add_node("embed", self._embed)
         g.add_node("load", self._load)
         g.add_node("plan", self._plan)
         g.add_node("clean", self._clean)
         g.add_node("page", self._page)
-        g.add_edge(START, "load")
+        g.add_edge(START, "embed")
+        g.add_edge("embed", "load")
         g.add_conditional_edges("load", self._more_batches, ["plan", "clean"])
         g.add_conditional_edges("plan", self._more_batches, ["plan", "clean"])
         g.add_conditional_edges("clean", lambda s: [Send("page", {"page": p}) for p in s["todo"]] or END, ["page", END])
@@ -148,8 +150,7 @@ class WikiBuilder:
         g.add_node("save", self._save_node)
         g.add_edge(START, "write")
         g.add_edge("write", "check")
-        g.add_conditional_edges("check", lambda s: "repair" if s["issues"] and not s.get("repaired") else "save",
-                                ["repair", "save"])
+        g.add_conditional_edges("check", self._after_check, ["repair", "save"])
         g.add_edge("repair", "check")
         g.add_edge("save", END)
         return g.compile()
@@ -168,6 +169,16 @@ class WikiBuilder:
                  f"{report.uncovered} đoạn chưa phân được, {report.failed} trang lỗi.")
         return report
 
+    # --- Bước 0: embedding cho tìm kiếm; hỏng thì wiki vẫn dựng được ---
+
+    def _embed(self, state: BuildState) -> dict:
+        try:
+            if count := self.search.index_missing():
+                self.log(f"Tạo embedding cho {count} đoạn")
+        except Exception as exc:
+            self.log(f"Chưa tạo được embedding ({exc}); tạm thời chỉ tìm theo từ khoá")
+        return {}
+
     # --- Bước 1: phân trang ---
 
     def _load(self, state: BuildState) -> dict:
@@ -177,7 +188,7 @@ class WikiBuilder:
                                                       ORDER BY document_id, ord""")]
         batches, size = [], 0
         for chunk in chunks:
-            if not batches or size + len(chunk["text"]) > PLAN_BATCH_CHARS:
+            if not batches or size + len(chunk["text"]) > self.llm.max_chars:
                 batches.append([])
                 size = 0
             batches[-1].append(chunk)
@@ -201,7 +212,7 @@ class WikiBuilder:
         if left:
             self.log(f"Còn {len(left)} đoạn chưa phân được; vẫn tìm được khi hỏi đáp")
             with self.db.connect() as con:
-                con.executemany("UPDATE chunks SET state='uncovered' WHERE id=?", [(c["id"],) for c in left])
+                con.cursor().executemany("UPDATE chunks SET state='uncovered' WHERE id=%s", [(c["id"],) for c in left])
         return {"batch": number + 1, "left": [], "uncovered": state["uncovered"] + len(left)}
 
     def _plan_once(self, batch: list) -> list:
@@ -223,15 +234,15 @@ class WikiBuilder:
                     continue
                 slug = slugify(page.slug or page.title)
                 category = page.category if page.category in CATEGORIES else "Khác"
-                con.execute("""INSERT INTO pages (slug, title, category, summary) VALUES (?,?,?,?)
-                               ON CONFLICT(slug) DO UPDATE SET dirty=1""", (slug, page.title, category, page.summary))
-                page_id = con.execute("SELECT id FROM pages WHERE slug=?", (slug,)).fetchone()["id"]
-                con.executemany("INSERT OR IGNORE INTO page_sources VALUES (?,?)", [(page_id, i) for i in ids])
+                con.execute("""INSERT INTO pages (slug, title, category, summary) VALUES (%s,%s,%s,%s)
+                               ON CONFLICT(slug) DO UPDATE SET dirty=true""", (slug, page.title, category, page.summary))
+                page_id = con.execute("SELECT id FROM pages WHERE slug=%s", (slug,)).fetchone()["id"]
+                con.cursor().executemany("INSERT INTO page_sources VALUES (%s,%s) ON CONFLICT DO NOTHING", [(page_id, i) for i in ids])
                 assigned |= ids
-            con.executemany("UPDATE chunks SET state='assigned', skip_reason=NULL WHERE id=?",
+            con.cursor().executemany("UPDATE chunks SET state='assigned', skip_reason=NULL WHERE id=%s",
                             [(i,) for i in assigned])
             skipped = {s.chunk_id: s.reason for s in plan.skipped if s.chunk_id in valid - assigned}
-            con.executemany("UPDATE chunks SET state='skipped', skip_reason=? WHERE id=?",
+            con.cursor().executemany("UPDATE chunks SET state='skipped', skip_reason=%s WHERE id=%s",
                             [(reason, i) for i, reason in skipped.items()])
         return [c for c in batch if c["id"] in alive and c["id"] not in assigned and c["id"] not in skipped]
 
@@ -240,7 +251,7 @@ class WikiBuilder:
     def _clean(self, state: BuildState) -> dict:
         removed = self._remove_orphans()
         with self.db.connect() as con:
-            dirty = [dict(p) for p in con.execute("""SELECT * FROM pages WHERE dirty=1
+            dirty = [dict(p) for p in con.execute("""SELECT * FROM pages WHERE dirty=true
                                    AND id IN (SELECT page_id FROM page_sources) ORDER BY id""")]
         for page in dirty:
             if page["locked"]:
@@ -258,11 +269,10 @@ class WikiBuilder:
             for page in orphans:
                 if page["locked"]:  # công sửa tay của BA không bị xoá tự động
                     issue = json.dumps(["Trang không còn tài liệu nguồn."], ensure_ascii=False)
-                    con.execute("UPDATE pages SET status='review', issues=? WHERE id=?", (issue, page["id"]))
+                    con.execute("UPDATE pages SET status='review', issues=%s WHERE id=%s", (issue, page["id"]))
                     index_page(con, page["id"])
                     continue
-                con.execute("DELETE FROM pages WHERE id=?", (page["id"],))
-                index_page(con, page["id"])
+                con.execute("DELETE FROM pages WHERE id=%s", (page["id"],))
                 removed.append(page["title"])
         for title in removed:  # ghi log sau khi transaction trên đã đóng
             self.log(f"Xoá trang không còn nguồn: {title}")
@@ -285,13 +295,26 @@ class WikiBuilder:
         page = state["page"]
         with self.db.connect() as con:
             chunks = con.execute("""SELECT c.* FROM chunks c JOIN page_sources s ON s.chunk_id=c.id
-                                    WHERE s.page_id=? ORDER BY c.document_id, c.ord""", (page["id"],)).fetchall()
-            others = con.execute("SELECT slug, title FROM pages WHERE id<>? ORDER BY slug", (page["id"],)).fetchall()
-        prompt = ("<trang_khac>\n" + "\n".join(f"- {o['slug']} | {o['title']}" for o in others) +
-                  f"\n</trang_khac>\n\n{_render(chunks)}\n\n"
-                  f"Viết trang “{page['title']}”. Trang này cần trả lời: {page['summary']}")
-        return {"prompt": prompt, "sources": {c["id"]: f"{c['heading']}\n{c['text']}" for c in chunks},
-                "slugs": {o["slug"] for o in others}, "draft": self._draft(prompt)}
+                                    WHERE s.page_id=%s ORDER BY c.document_id, c.ord""", (page["id"],)).fetchall()
+            others = con.execute("SELECT slug, title FROM pages WHERE id<>%s ORDER BY slug", (page["id"],)).fetchall()
+        intro = "<trang_khac>\n" + "\n".join(f"- {o['slug']} | {o['title']}" for o in others) + "\n</trang_khac>"
+        ask = f"Viết trang “{page['title']}”. Trang này cần trả lời: {page['summary']}"
+        groups = self._split(chunks)
+        prompts = [f"{intro}\n\n{_render(group)}\n\n{ask}" + (
+            f"\nTài liệu dài nên trang được viết làm {len(groups)} phần. Đây là phần {n}; chỉ viết nội dung của các đoạn trên."
+            if len(groups) > 1 else "") for n, group in enumerate(groups, 1)]
+        return {"prompts": prompts, "sources": {c["id"]: f"{c['heading']}\n{c['text']}" for c in chunks},
+                "slugs": {o["slug"] for o in others}, "draft": "\n\n".join(map(self._draft, prompts))}
+
+    def _split(self, chunks: list) -> list[list]:
+        groups, size = [], 0
+        for chunk in chunks:
+            if not groups or size + len(chunk["text"]) > self.llm.max_chars:
+                groups.append([])
+                size = 0
+            groups[-1].append(chunk)
+            size += len(chunk["text"])
+        return groups
 
     def _draft(self, prompt: str) -> str:
         return self.llm.structured(WRITE_SYSTEM, prompt, Draft, self.settings.build_effort).body
@@ -302,8 +325,13 @@ class WikiBuilder:
             return {}  # bản sửa tệ hơn thì giữ bản cũ
         return {"body": state["draft"], "issues": issues}
 
+    def _after_check(self, state: PageState) -> str:
+        # Bản nháp cộng nguồn phải vừa một lần gọi; trang quá dài thì để BA duyệt.
+        fits = len(state["prompts"]) == 1 and len(state["prompts"][0]) + len(state["body"]) < self.llm.max_chars * 1.5
+        return "repair" if state["issues"] and not state.get("repaired") and fits else "save"
+
     def _repair(self, state: PageState) -> dict:
-        prompt = (f"{state['prompt']}\n\n<ban_nhap>\n{state['body']}\n</ban_nhap>\n\nBản nháp trên có các lỗi sau. Sửa "
+        prompt = (f"{state['prompts'][0]}\n\n<ban_nhap>\n{state['body']}\n</ban_nhap>\n\nBản nháp trên có các lỗi sau. Sửa "
                   "hết lỗi, giữ nguyên phần đã đúng, trả về toàn bộ trang. Ý nào không có nguồn thì bỏ.\n- "
                   + "\n- ".join(state["issues"]))
         return {"draft": self._draft(prompt), "repaired": True}
@@ -314,13 +342,12 @@ class WikiBuilder:
 
     def _save(self, page_id: int, body: str, issues: list[str], used: set[int]) -> None:
         with self.db.connect() as con:
-            con.execute("BEGIN IMMEDIATE")
-            page = con.execute("SELECT locked FROM pages WHERE id=?", (page_id,)).fetchone()
+            page = con.execute("SELECT locked FROM pages WHERE id=%s FOR UPDATE", (page_id,)).fetchone()
             if page is None or page["locked"]:  # BA vừa sửa hoặc xoá trong lúc đang viết
                 return
-            now = {r["chunk_id"] for r in con.execute("SELECT chunk_id FROM page_sources WHERE page_id=?", (page_id,))}
-            con.execute("""UPDATE pages SET body=?, status=?, issues=?, dirty=?, updated_at=datetime('now')
-                           WHERE id=?""", (body, "review" if issues else "published",
-                                           json.dumps(issues, ensure_ascii=False), int(now != used), page_id))
-            con.execute("INSERT INTO revisions (page_id, body, author) VALUES (?,?,'harness')", (page_id, body))
+            now = {r["chunk_id"] for r in con.execute("SELECT chunk_id FROM page_sources WHERE page_id=%s", (page_id,))}
+            con.execute("""UPDATE pages SET body=%s, status=%s, issues=%s, dirty=%s, updated_at=now()
+                           WHERE id=%s""", (body, "review" if issues else "published",
+                                           json.dumps(issues, ensure_ascii=False), now != used, page_id))
+            con.execute("INSERT INTO revisions (page_id, body, author) VALUES (%s,%s,'harness')", (page_id, body))
             index_page(con, page_id)

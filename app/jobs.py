@@ -1,4 +1,4 @@
-"""Hàng đợi việc nền trong SQLite, một luồng xử lý. Việc dở dang được chạy lại khi khởi động."""
+"""Hàng đợi việc nền trong PostgreSQL, một luồng xử lý. Việc dở dang được chạy lại khi khởi động."""
 import json
 import logging
 import threading
@@ -10,13 +10,14 @@ from .ingest import save_document
 from .llm import LLM, LLMError
 from .parsers import ParseError
 from .parsers.confluence import ConfluenceClient, parse_storage
+from .search import Search
 
 logger = logging.getLogger(__name__)
 
 
 class Worker:
-    def __init__(self, db: Database, llm: LLM, settings: Settings, confluence_transport=None):
-        self.db, self.llm, self.settings = db, llm, settings
+    def __init__(self, db: Database, llm: LLM, search: Search, settings: Settings, confluence_transport=None):
+        self.db, self.llm, self.search, self.settings = db, llm, search, settings
         self.confluence_transport = confluence_transport
         self._wake, self._stop = threading.Event(), threading.Event()
         self._thread: threading.Thread | None = None
@@ -30,15 +31,17 @@ class Worker:
     def stop(self) -> None:
         self._stop.set()
         self._wake.set()
+        if self._thread:
+            self._thread.join(timeout=5)
 
     def enqueue(self, kind: str, user: str, payload: dict | None = None) -> int:
         with self.db.connect() as con:
-            con.execute("BEGIN IMMEDIATE")
+            con.execute("SELECT pg_advisory_xact_lock(724003)")
             waiting = con.execute("SELECT id FROM jobs WHERE kind='build' AND status='queued'").fetchone()
             if kind == "build" and waiting:  # một lần build xử lý mọi thay đổi đang chờ
                 return waiting["id"]
-            job_id = con.execute("INSERT INTO jobs (kind, payload, created_by) VALUES (?,?,?)",
-                                 (kind, json.dumps(payload or {}), user)).lastrowid
+            job_id = con.execute("INSERT INTO jobs (kind, payload, created_by) VALUES (%s,%s,%s) RETURNING id",
+                                 (kind, json.dumps(payload or {}), user)).fetchone()["id"]
         self._wake.set()
         return job_id
 
@@ -50,24 +53,23 @@ class Worker:
 
     def run_next(self) -> bool:
         with self.db.connect() as con:
-            con.execute("BEGIN IMMEDIATE")
-            job = con.execute("SELECT * FROM jobs WHERE status='queued' ORDER BY id LIMIT 1").fetchone()
+            job = con.execute("SELECT * FROM jobs WHERE status='queued' ORDER BY id LIMIT 1 FOR UPDATE SKIP LOCKED").fetchone()
             if not job:
                 return False
-            con.execute("UPDATE jobs SET status='running' WHERE id=?", (job["id"],))
+            con.execute("UPDATE jobs SET status='running' WHERE id=%s", (job["id"],))
 
         def log(line: str) -> None:
             with self.db.connect() as con:
-                con.execute("UPDATE jobs SET log = log || ? WHERE id=?", (line + "\n", job["id"]))
+                con.execute("UPDATE jobs SET log = log || %s WHERE id=%s", (line + "\n", job["id"]))
 
         status = "done"
         try:
             if job["kind"] == "build":
-                report = WikiBuilder(self.db, self.llm, self.settings, log).build()
+                report = WikiBuilder(self.db, self.llm, self.search, self.settings, log).build()
                 if report.failed:
                     status = "failed"
             else:
-                self._confluence(json.loads(job["payload"]), job["created_by"], log)
+                self._confluence(job["payload"], job["created_by"], log)
         except (ParseError, LLMError) as exc:
             status = "failed"
             log(str(exc))
@@ -76,7 +78,7 @@ class Worker:
             logger.exception("Job %s lỗi", job["id"])
             log("Lỗi không mong muốn, xem log máy chủ.")
         with self.db.connect() as con:
-            con.execute("UPDATE jobs SET status=?, finished_at=datetime('now') WHERE id=?", (status, job["id"]))
+            con.execute("UPDATE jobs SET status=%s, finished_at=now() WHERE id=%s", (status, job["id"]))
         return True
 
     def _confluence(self, payload: dict, user: str, log) -> None:

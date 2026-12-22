@@ -1,19 +1,30 @@
 """Cấu hình đọc từ biến môi trường (xem .env.example)."""
 import os
-import secrets
 from dataclasses import dataclass
 from pathlib import Path
 
 
 @dataclass(frozen=True)
 class Settings:
+    database_url: str
     data_dir: Path
-    model: str
+    max_upload_mb: int
+    # LLM
+    llm_provider: str  # "ollama" hoặc "claude"
+    ollama_base_url: str
+    ollama_model: str
+    ollama_num_ctx: int
+    claude_model: str
     build_effort: str
     answer_effort: str
     write_workers: int
-    max_upload_mb: int
-    cookie_secure: bool
+    embedding_model: str  # rỗng: tắt tìm theo ngữ nghĩa
+    # Keycloak
+    keycloak_url: str
+    keycloak_internal_url: str
+    keycloak_realm: str
+    keycloak_client_id: str
+    # Confluence
     confluence_type: str  # "cloud" hoặc "server"
     confluence_base_url: str
     confluence_email: str
@@ -21,40 +32,49 @@ class Settings:
     confluence_max_pages: int
 
     @property
-    def db_path(self) -> Path:
-        return self.data_dir / "wiki.db"
-
-    @property
     def upload_dir(self) -> Path:
         return self.data_dir / "uploads"
 
+    @property
+    def keycloak_issuer(self) -> str:
+        return f"{self.keycloak_url}/realms/{self.keycloak_realm}"
+
+    @property
+    def keycloak_jwks_url(self) -> str:
+        return f"{self.keycloak_internal_url}/realms/{self.keycloak_realm}/protocol/openid-connect/certs"
+
 
 def load_settings() -> Settings:
-    env = os.environ.get
+    def env(name: str, default: str = "") -> str:
+        return os.environ.get(name) or default  # dòng để trống trong .env được coi như không đặt
+
+    provider = env("LLM_PROVIDER", "ollama").lower()
+    if provider not in ("ollama", "claude"):
+        raise ValueError(f"LLM_PROVIDER phải là ollama hoặc claude, đang là {provider!r}.")
+    keycloak_url = env("KEYCLOAK_URL", "http://localhost:8080").rstrip("/")
     settings = Settings(
+        database_url=env("DATABASE_URL", "postgresql://wiki:wiki@localhost:5433/wiki"),
         data_dir=Path(env("DATA_DIR", "data")),
-        model=env("CLAUDE_MODEL", "claude-opus-5-6"),
+        max_upload_mb=int(env("MAX_UPLOAD_MB", "50")),
+        llm_provider=provider,
+        ollama_base_url=env("OLLAMA_BASE_URL", "http://localhost:11434"),
+        ollama_model=env("OLLAMA_MODEL", "qwen3:8b"),
+        ollama_num_ctx=int(env("OLLAMA_NUM_CTX", "16384")),
+        claude_model=env("CLAUDE_MODEL", "claude-opus-5-6"),
         build_effort=env("BUILD_EFFORT", "medium"),
         answer_effort=env("ANSWER_EFFORT", "medium"),
-        write_workers=int(env("WRITE_WORKERS", "4")),
-        max_upload_mb=int(env("MAX_UPLOAD_MB", "50")),
-        cookie_secure=env("COOKIE_SECURE", "0") == "1",
+        # Ollama trên một máy xử lý lần lượt; chạy song song chỉ làm mỗi trang chậm đi.
+        write_workers=int(env("WRITE_WORKERS", "1" if provider == "ollama" else "4")),
+        embedding_model="" if env("EMBEDDING_MODEL").lower() == "off" else env("EMBEDDING_MODEL", "bge-m3"),
+        keycloak_url=keycloak_url,
+        keycloak_internal_url=env("KEYCLOAK_INTERNAL_URL", keycloak_url).rstrip("/"),
+        keycloak_realm=env("KEYCLOAK_REALM", "wiki"),
+        keycloak_client_id=env("KEYCLOAK_CLIENT_ID", "wiki-web"),
         confluence_type=env("CONFLUENCE_TYPE", "cloud").lower(),
-        confluence_base_url=env("CONFLUENCE_BASE_URL", "").rstrip("/"),
-        confluence_email=env("CONFLUENCE_EMAIL", ""),
-        confluence_token=env("CONFLUENCE_TOKEN", ""),
+        confluence_base_url=env("CONFLUENCE_BASE_URL").rstrip("/"),
+        confluence_email=env("CONFLUENCE_EMAIL"),
+        confluence_token=env("CONFLUENCE_TOKEN"),
         confluence_max_pages=int(env("CONFLUENCE_MAX_PAGES", "200")),
     )
     settings.upload_dir.mkdir(parents=True, exist_ok=True)
     return settings
-
-
-def session_secret(settings: Settings) -> str:
-    """Khoá ký cookie. Sinh một lần và giữ trong thư mục dữ liệu."""
-    if os.environ.get("SECRET_KEY"):
-        return os.environ["SECRET_KEY"]
-    path = settings.data_dir / "secret_key"
-    if not path.exists():
-        path.write_text(secrets.token_hex(32))
-        path.chmod(0o600)
-    return path.read_text().strip()
