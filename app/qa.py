@@ -13,7 +13,7 @@ from .llm import LLM, Citation, LLMError, Source, Text
 from .search import Search
 from .verify import CITE, LINK
 
-PAGE_LIMIT, CHUNK_LIMIT, HISTORY_TURNS = 4, 12, 5
+PAGE_LIMIT, HISTORY_TURNS = 4, 5
 
 EXPAND_SYSTEM = """Bạn viết truy vấn tìm kiếm cho kho tài liệu nghiệp vụ tiếng Việt. Từ câu hỏi (và hội thoại trước đó \
 nếu có), trả về 2 đến 4 truy vấn ngắn, mỗi truy vấn là cụm từ khoá có thể xuất hiện nguyên văn trong tài liệu. Thay đại \
@@ -48,7 +48,7 @@ class Assistant:
 
     def retrieve(self, queries: list[str]) -> tuple[list[Source], list[dict]]:
         """Nguồn cho model, và thông tin hiển thị tương ứng từng nguồn."""
-        chunk_ids, page_ids = self.search.chunks(queries, CHUNK_LIMIT), self.search.pages(queries, PAGE_LIMIT)
+        chunk_ids, page_ids = self.search.chunks(queries, self.llm.max_chunks), self.search.pages(queries, PAGE_LIMIT)
         found: list[tuple[Source, dict]] = []
         with self.db.connect() as con:
             for chunk_id in chunk_ids:

@@ -14,6 +14,7 @@ class FakeLLM:
 
     max_chars = 200_000
     links = True
+    max_chunks = 12
 
     def __init__(self):
         self.calls = []

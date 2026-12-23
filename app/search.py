@@ -55,8 +55,11 @@ def terms(query: str) -> list[str]:
     return sorted(singles | pairs)
 
 
-def keyword_search(con, table: str, query: str, limit: int) -> list[int]:
-    """Cộng độ hiếm (IDF) của các từ khớp, giảm nhẹ theo độ dài. PostgreSQL không có sẵn IDF trong ts_rank."""
+def keyword_search(con, table: str, query: str, limit: int) -> list[tuple[int, float]]:
+    """Xếp theo tổng độ hiếm (IDF) của các từ khớp, giảm nhẹ theo độ dài. PostgreSQL không có sẵn IDF trong ts_rank.
+
+    Trả về (id, độ phủ): phần độ hiếm của câu hỏi mà mục đó khớp, từ 0 đến 1. Mã "TS-07" khớp trọn thì gần 1,
+    còn câu dài chỉ trùng vài âm tiết phổ biến thì gần 0."""
     assert table in ("chunks", "pages")
     wanted = terms(query)
     if not wanted:
@@ -65,10 +68,11 @@ def keyword_search(con, table: str, query: str, limit: int) -> list[int]:
         WITH hits AS MATERIALIZED (
           SELECT t.term, c.id, length(c.fts) AS len FROM unnest(%s::text[]) AS t(term)
           JOIN {table} c ON c.fts @@ to_tsquery('simple', t.term)),
-        idf AS (SELECT term, ln(1 + (SELECT count(*) FROM {table})::float / count(*)) AS w FROM hits GROUP BY term)
-        SELECT id FROM hits JOIN idf USING (term) GROUP BY id, len
-        ORDER BY sum(w) / (1 + ln(1 + len / 100.0)) DESC, id LIMIT %s""", (wanted, limit))
-    return [r["id"] for r in rows]
+        idf AS (SELECT t.term, ln(1 + (SELECT count(*) FROM {table})::float / greatest(count(h.id), 1)) AS w
+                FROM unnest(%s::text[]) AS t(term) LEFT JOIN hits h USING (term) GROUP BY t.term)
+        SELECT id, sum(w) / (SELECT sum(w) FROM idf) AS coverage FROM hits JOIN idf USING (term) GROUP BY id, len
+        ORDER BY sum(w) / (1 + ln(1 + len / 100.0)) DESC, id LIMIT %s""", (wanted, wanted, limit))
+    return [(r["id"], float(r["coverage"])) for r in rows]
 
 
 class Search:
@@ -102,7 +106,7 @@ class Search:
         return [r["id"] for r in rows]
 
     def chunks(self, queries: list[str], limit: int) -> list[int]:
-        """Gộp thứ hạng của mọi truy vấn và cả hai cách tìm (reciprocal rank fusion)."""
+        """Gộp thứ hạng của mọi truy vấn và cả hai cách tìm."""
         vectors = []
         if self.embedder:
             try:
@@ -110,20 +114,30 @@ class Search:
             except Exception as exc:  # embedding hỏng thì vẫn trả lời được bằng từ khoá
                 logger.warning("Không tính được embedding cho câu hỏi: %s", exc)
         with self.db.connect() as con:
-            rankings = [keyword_search(con, "chunks", q, limit * 2) for q in queries]
-            rankings += [self._semantic(con, v, limit * 2) for v in vectors]
+            rankings = [(w, keyword_search(con, "chunks", q, limit * 2)) for q, w in zip(queries, _weights(queries))]
+            rankings += [(w, [(i, 1.0) for i in self._semantic(con, v, limit * 2)])
+                         for v, w in zip(vectors, _weights(queries))]
         return fuse(rankings, limit)
 
     def pages(self, queries: list[str], limit: int) -> list[int]:
         with self.db.connect() as con:
-            return fuse([keyword_search(con, "pages", q, limit * 2) for q in queries], limit)
+            return fuse([(w, keyword_search(con, "pages", q, limit * 2))
+                         for q, w in zip(queries, _weights(queries))], limit)
 
 
-def fuse(rankings: list[list[int]], limit: int) -> list[int]:
+def _weights(queries: list[str]) -> list[float]:
+    """Câu hỏi gốc đứng đầu danh sách và nặng bằng tất cả truy vấn do model viết thêm cộng lại."""
+    return [1.0] + [1 / (len(queries) - 1)] * (len(queries) - 1) if len(queries) > 1 else [1.0] * len(queries)
+
+
+def fuse(rankings: list[tuple[float, list[tuple[int, float]]]], limit: int) -> list[int]:
+    """Reciprocal rank fusion có trọng số. Mỗi danh sách là (trọng số, [(id, độ tin cậy)]) theo thứ tự.
+
+    Hằng số 10 thay vì 60 quen dùng: danh sách ở đây ngắn, với 60 thì đứng thứ 10 ở hai danh sách thắng đứng đầu một."""
     scores: dict[int, float] = defaultdict(float)
-    for ranking in rankings:
-        for rank, item in enumerate(ranking):
-            scores[item] += 1 / (60 + rank)
+    for weight, ranking in rankings:
+        for rank, (item, confidence) in enumerate(ranking):
+            scores[item] += weight * confidence / (10 + rank)
     return sorted(scores, key=lambda i: (-scores[i], i))[:limit]
 
 

@@ -14,8 +14,10 @@ import psycopg
 from app.config import load_settings
 from app.db import Database
 from app.llm import create_llm
-from app.qa import CHUNK_LIMIT, EXPAND_SYSTEM, Queries
+from app.qa import EXPAND_SYSTEM, Queries
 from app.search import OllamaEmbedder, Search, fold
+
+CHUNK_LIMIT, SMALL_LIMIT = 12, 6  # số đoạn đưa cho Claude và cho Qwen
 
 SECTIONS = """Hoàn trả phí giao dịch|Phí thu sai được hoàn trả vào tài khoản nguồn trong 3 ngày làm việc.
 Phong toả tài khoản|Tài khoản bị phong toả khi có văn bản của cơ quan có thẩm quyền hoặc có dấu hiệu gian lận.
@@ -138,7 +140,7 @@ def run(db: Database, embedder, llm) -> None:
         for method, values in ranks.items():
             hit = [v for v in values if v]
             print(f"  => {method}: đứng đầu {sum(v == 1 for v in hit)}/{len(values)}, trong 3 kết quả đầu "
-                  f"{sum(v <= 3 for v in hit)}/{len(values)}, trong {CHUNK_LIMIT}: {len(hit)}/{len(values)}")
+                  f"{sum(v <= 3 for v in hit)}/{len(values)}, trong {SMALL_LIMIT}: {sum(v <= SMALL_LIMIT for v in hit)}/{len(values)}, trong {CHUNK_LIMIT}: {len(hit)}/{len(values)}")
 
 
 if __name__ == "__main__":

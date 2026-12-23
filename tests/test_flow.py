@@ -7,7 +7,7 @@ from fastapi.testclient import TestClient
 from app.config import load_settings
 from app.harness import WikiBuilder
 from app.llm import LLMError
-from app.search import Search
+from app.search import Search, fuse
 from tests.conftest import auth
 from tests.fakes import FakeEmbedder
 from tests.samples import make_docx, make_pdf
@@ -220,3 +220,11 @@ def test_model_without_links_is_not_shown_other_pages(client, upload, llm, tmp_p
     client.work()
     drafts = [prompt for name, prompt in llm.calls if name == "Draft"]
     assert drafts and not any("<trang_khac>" in prompt for prompt in drafts)
+
+
+def test_strong_match_beats_weak_matches_in_both_lists():
+    """Đứng đầu theo ngữ nghĩa phải thắng mục đứng giữa cả hai danh sách mà chỉ trùng vài từ phổ biến."""
+    meaning = [(1, 1.0), *((i, 1.0) for i in [20, 21, 22, 23, 24, 10, 11, 12])]
+    keywords = [(i, 0.15) for i in (10, 11, 12)]
+    assert fuse([(1.0, keywords), (1.0, meaning)], 3)[0] == 1
+    assert fuse([(1.0, [(7, 0.9)]), (1.0, [(8, 1.0), (9, 1.0), (7, 1.0)])], 3)[0] == 7  # khớp trọn mã
