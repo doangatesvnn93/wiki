@@ -336,7 +336,8 @@ class WikiBuilder:
         return self.llm.structured(WRITE_SYSTEM + (LINK_RULE if self.llm.links else ""), prompt, Draft, self.settings.build_effort).body
 
     def _check(self, state: PageState) -> dict:
-        draft = tidy(state["draft"], state["slugs"])
+        headings = {s.split("\n", 1)[0] for s in state["sources"].values()}
+        draft = tidy(state["draft"], state["slugs"], headings)
         issues = check_page(draft, state["sources"], state["slugs"])
         if "body" in state and len(issues) > len(state["issues"]):
             return {}  # bản sửa tệ hơn thì giữ bản cũ

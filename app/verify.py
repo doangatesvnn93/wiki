@@ -3,7 +3,10 @@
 Trang chỉ được xuất bản khi: mọi trích dẫn trỏ đúng nguồn của trang, mỗi khối nội dung
 có trích dẫn, mọi con số có mặt trong đúng đoạn được trích, và mọi liên kết đều tồn tại.
 """
+import html
 import re
+
+from .search import fold
 
 CITE = re.compile(r"\[#(\d+)\]")
 LINK = re.compile(r"\[\[([^\]|]+)(?:\|([^\]]+))?\]\]")
@@ -43,15 +46,30 @@ NO_CONFLICT = re.compile(r"""(?mix)^\#{2,6}[^\n]*chưa\ thống\ nhất[^\n]*\n\
     không\ (?:có|phát\ hiện)\ (?:điểm\ |nội\ dung\ |thông\ tin\ )?(?:nào\ )?(?:chưa\ thống\ nhất|mâu\ thuẫn)
     (?:\ (?:nào|trong|giữa)[^\n\d,:;]*?)?(?:[ .]|\[\#\d+\])*(?=\n|\Z)""")
 
-# Danh mục nguồn model tự đánh số "- [1] Tên mục". Mục có trích dẫn [#id] thật thì không khớp, nên được giữ.
-OWN_SOURCE_LIST = re.compile(r"(?mi)^#{2,6}\s+(?:tài liệu tham khảo|nguồn(?: tham khảo| trích dẫn)?|trích dẫn)\s*:?[ \t]*\n(?:\s*(?:[-*]\s+)?\[\d+\][^\n#]*(?:\n|\Z))+\s*\Z")
+
+def _drop_source_list(body: str, headings: set[str]) -> str:
+    """Bỏ mục cuối trang nếu nó chỉ liệt kê lại tên nguồn, dù model đặt tên mục và viết liên kết kiểu gì.
+
+    Dòng có trích dẫn [#id] thật, hoặc có chữ nào ngoài tên nguồn, thì cả mục được giữ để bộ kiểm tra xử lý."""
+    start = max((m.start() for m in re.finditer(r"(?m)^#{2,6}\s", body)), default=None)
+    lines = [l for l in body[start:].splitlines()[1:] if l.strip()] if start is not None else []
+    if not lines:
+        return body
+    names = {fold(part) for h in headings for part in (h, *h.split(" > "))}
+    names |= {re.sub(r"^[\d ]+", "", n) for n in names}
+    for line in lines:
+        numbered = re.match(r"\s*(?:[-*]\s+)?\[\d+\]", line)
+        text = re.sub(r"\[([^\]]*)\]\([^)]*\)", r"\1", re.sub(r"^\s*(?:[-*]|\d+[.)])\s+", "", html.unescape(line)))
+        if CITE.search(line) or not (numbered or fold(text) in names):
+            return body
+    return body[:start]
 
 
-def tidy(body: str, slugs: set[str]) -> str:
+def tidy(body: str, slugs: set[str], headings: set[str] = frozenset()) -> str:
     """Sửa lỗi trình bày hay gặp ở model nhỏ trước khi kiểm tra. Chỉ đụng tới cách trình bày, không đụng nội dung."""
     body = CITES_AFTER_ROW.sub(lambda m: f"{m[1]} {m[2].strip(' ,;')} |", body)  # trích dẫn nằm ngoài bảng
     body = NO_CONFLICT.sub("", body)  # mục chỉ để nói là không có gì
-    body = OWN_SOURCE_LIST.sub("", body)
+    body = _drop_source_list(body, headings)
     lines = []
     for line in body.splitlines():
         if LINK.search(line) and not re.search(r"\w", CITE.sub("", LINK.sub("", line))):

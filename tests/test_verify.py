@@ -64,3 +64,13 @@ def test_tidy_drops_only_self_numbered_source_list():
     assert tidy(page + "\n\n## Tài liệu tham khảo\n- [1] Quy định phí\n- [2] Phạm vi", set()) == page
     real = page + "\n\n## Tài liệu tham khảo\n\n- Thông tư 39 [#1]\n- [2] Phạm vi"
     assert tidy(real, set()) == real
+
+
+def test_tidy_drops_source_list_whatever_it_is_called():
+    page = "## Phí\n\nPhí 5 đồng [#1]."
+    headings = {"Mẫu - Quy định", "Mẫu - Quy định > 1. Phạm vi áp dụng"}
+    links = "\n\n### Tài liệu liên quan\n- [Mẫu - Quy định](#1)\n- [Mẫu - Quy định &gt; 1. Phạm vi áp dụng](#2)"
+    assert tidy(page + links, set(), headings) == page
+    assert tidy(page + "\n\n## Nguồn\n1. Phạm vi áp dụng\n2. Mẫu - Quy định", set(), headings) == page
+    extra = page + "\n\n## Nguồn\n- Mẫu - Quy định\n- Thông tư 39"  # có tên lạ: giữ lại để bộ kiểm tra báo
+    assert tidy(extra, set(), headings) == extra
