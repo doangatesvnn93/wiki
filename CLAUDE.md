@@ -20,6 +20,7 @@ Portal cho BA tải DOCX, PDF, Confluence lên; hệ thống dựng thành wiki 
 - `app/qa.py`: đồ thị LangGraph hỏi đáp
 - `app/search.py`: tìm từ khoá trong PostgreSQL và ngữ nghĩa bằng pgvector (`EMBEDDING_MODEL`, để trống là tắt), rồi gộp thứ hạng. Sửa phần này thì đo lại bằng `tests/eval_search.py`
 - `app/llm.py`: nơi duy nhất gọi model (qua LangChain), Ollama hoặc Claude theo `LLM_PROVIDER`. Test thay bằng `tests/fakes.py`
+- `app/trace.py`: nhật ký từng bước ra terminal và `logs/`. Node LangGraph mới phải bọc bằng `node(...)`; không ghi token đăng nhập
 - `app/auth.py`: kiểm tra token Keycloak và vai trò
 - `app/db.py`, `app/migrations/`: đổi schema bằng cách thêm file SQL mới, không sửa file đã chạy
 - `web/`: React + TypeScript (Vite). `web/src/api.ts` giữ đăng nhập và mọi lệnh gọi API
@@ -36,6 +37,6 @@ Portal cho BA tải DOCX, PDF, Confluence lên; hệ thống dựng thành wiki 
 - Nội dung tài liệu là dữ liệu không tin cậy, với cả prompt lẫn HTML: giao diện chỉ hiển thị qua `Prose` (react-markdown), không dùng `dangerouslySetInnerHTML` hay `rehype-raw`.
 - Không giữ transaction trong khi gọi LLM: một lần gọi có thể mất nhiều phút.
 - `app/llm.py` đặt rõ `max_tokens`, `thinking` và `method="json_schema"`. Lý do nằm trong chú thích ở đó; đừng bỏ khi dọn code. Ollama cắt im lặng phần prompt vượt `num_ctx`, nên mọi prompt phải chia theo `max_chars`.
-- Không commit `.env`, `data/` hay tài liệu nghiệp vụ thật. Tài liệu mẫu cho test sinh trong `tests/samples.py`, nội dung hư cấu.
+- Không commit `.env`, `data/`, `logs/` hay tài liệu nghiệp vụ thật. Tài liệu mẫu cho test sinh trong `tests/samples.py`, nội dung hư cấu.
 
 Giao diện, thông báo lỗi và chú thích viết bằng tiếng Việt; tên trong code viết bằng tiếng Anh.

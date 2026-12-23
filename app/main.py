@@ -23,6 +23,7 @@ from .llm import LLM, create_llm
 from .parsers import ParseError
 from .qa import Assistant
 from .search import Embedder, OllamaEmbedder, Search, index_page
+from .trace import Tracer, failed
 from .versions import compare, outline, to_docx
 
 WEB = Path(__file__).resolve().parent.parent / "web" / "dist"
@@ -63,7 +64,8 @@ def create_app(llm: LLM | None = None, embedder: Embedder | None = None, start_w
     if embedder is None and settings.embedding_model:
         embedder = OllamaEmbedder(settings.embedding_model, settings.ollama_base_url)
     search = Search(db, embedder)
-    worker = Worker(db, llm, search, settings, confluence_transport)
+    tracer = Tracer(settings.trace_dir, settings.trace_days)
+    worker = Worker(db, llm, search, settings, confluence_transport, tracer)
     assistant = Assistant(db, llm, search, settings)
 
     @asynccontextmanager
@@ -94,6 +96,17 @@ def create_app(llm: LLM | None = None, embedder: Embedder | None = None, start_w
         response.headers["X-Content-Type-Options"] = "nosniff"
         response.headers["Referrer-Policy"] = "same-origin"
         return response
+
+    @app.middleware("http")
+    async def record_writes(request: Request, call_next):
+        """Ghi nhật ký các lệnh thay đổi dữ liệu. Lệnh xem thì bỏ qua cho đỡ nhiễu; hỏi đáp tự ghi vì trả lời dần."""
+        if request.method in ("GET", "HEAD", "OPTIONS") or request.url.path == "/api/ask":
+            return await call_next(request)
+        with tracer.record("api", f"{request.method} {request.url.path}", None):
+            response = await call_next(request)
+            if response.status_code >= 400:
+                failed(f"HTTP {response.status_code}")
+            return response
 
     viewer, editor = Depends(current_user), Depends(require("editor"))
 
@@ -349,7 +362,9 @@ def create_app(llm: LLM | None = None, embedder: Embedder | None = None, start_w
     @app.post("/api/ask")
     def ask(data: Ask, user=viewer):
         def stream():
-            for event in assistant.ask(data.question.strip(), data.conversation, user["id"], user["username"]):
+            events = tracer.stream(data.question.strip(), user["username"], lambda: assistant.ask(
+                data.question.strip(), data.conversation, user["id"], user["username"]))
+            for event in events:
                 yield json.dumps(event, ensure_ascii=False) + "\n"
         return StreamingResponse(stream(), media_type="application/x-ndjson",
                                  headers={"Cache-Control": "no-store", "X-Accel-Buffering": "no"})

@@ -11,6 +11,7 @@ from .config import Settings
 from .db import Database
 from .llm import LLM, Citation, LLMError, Source, Text
 from .search import Search
+from .trace import node
 from .verify import CITE, LINK
 
 PAGE_LIMIT, HISTORY_TURNS = 4, 5
@@ -84,10 +85,10 @@ class Assistant:
 
     def _graph(self):
         g = StateGraph(AskState)
-        g.add_node("expand", self._expand)
-        g.add_node("retrieve", self._retrieve)
-        g.add_node("answer", self._answer)
-        g.add_node("no_source", self._no_source)
+        g.add_node("expand", node("expand", self._expand))
+        g.add_node("retrieve", node("retrieve", self._retrieve))
+        g.add_node("answer", node("answer", self._answer))
+        g.add_node("no_source", node("no_source", self._no_source))
         g.add_edge(START, "expand")
         g.add_edge("expand", "retrieve")
         g.add_conditional_edges("retrieve", lambda s: "answer" if s["sources"] else "no_source", ["answer", "no_source"])

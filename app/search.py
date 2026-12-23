@@ -7,6 +7,7 @@ from collections import defaultdict
 from typing import Protocol
 
 from .db import Database
+from .trace import span
 
 logger = logging.getLogger(__name__)
 
@@ -31,10 +32,12 @@ class OllamaEmbedder:
         self._client = OllamaEmbeddings(model=model, base_url=base_url, client_kwargs={"timeout": 120})
 
     def documents(self, texts):
-        return self._client.embed_documents(texts)
+        with span("embed", self.name, {"count": len(texts), "first": texts[0] if texts else ""}):
+            return self._client.embed_documents(texts)
 
     def query(self, text):
-        return self._client.embed_query(text)
+        with span("embed", self.name, text):
+            return self._client.embed_query(text)
 
 
 def fold(text: str) -> str:
@@ -107,6 +110,16 @@ class Search:
 
     def chunks(self, queries: list[str], limit: int) -> list[int]:
         """Gộp thứ hạng của mọi truy vấn và cả hai cách tìm."""
+        with span("search", "Tìm đoạn tài liệu", {"queries": queries, "limit": limit}) as step:
+            rankings, labels = self._rankings(queries, limit)
+            result = fuse(rankings, limit)
+            if step:
+                step.output = {"chosen": result, "rankings": [
+                    {**label, "weight": round(weight, 2), "ids": [i for i, _ in ranking], "confidence": [round(c, 2) for _, c in ranking]}
+                    for label, (weight, ranking) in zip(labels, rankings)]}
+        return result
+
+    def _rankings(self, queries: list[str], limit: int):
         vectors = []
         if self.embedder:
             try:
@@ -117,12 +130,16 @@ class Search:
             rankings = [(w, keyword_search(con, "chunks", q, limit * 2)) for q, w in zip(queries, _weights(queries))]
             rankings += [(w, [(i, 1.0) for i in self._semantic(con, v, limit * 2)])
                          for v, w in zip(vectors, _weights(queries))]
-        return fuse(rankings, limit)
+        return rankings, [{"by": "từ khoá", "query": q} for q in queries] + [{"by": "ngữ nghĩa", "query": q} for q in queries[:len(vectors)]]
 
     def pages(self, queries: list[str], limit: int) -> list[int]:
-        with self.db.connect() as con:
-            return fuse([(w, keyword_search(con, "pages", q, limit * 2))
-                         for q, w in zip(queries, _weights(queries))], limit)
+        with span("search", "Tìm trang wiki", {"queries": queries, "limit": limit}) as step:
+            with self.db.connect() as con:
+                result = fuse([(w, keyword_search(con, "pages", q, limit * 2))
+                               for q, w in zip(queries, _weights(queries))], limit)
+            if step:
+                step.output = {"chosen": result}
+        return result
 
 
 def _weights(queries: list[str]) -> list[float]:

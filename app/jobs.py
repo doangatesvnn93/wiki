@@ -12,14 +12,18 @@ from .llm import LLM, LLMError
 from .parsers import ParseError
 from .parsers.confluence import ConfluenceClient, parse_storage
 from .search import Search
+from .trace import Tracer, failed
 
 logger = logging.getLogger(__name__)
+JOB_NAMES = {"build": "Dựng wiki", "confluence": "Lấy từ Confluence", "changes": "Đọc yêu cầu thay đổi"}
 
 
 class Worker:
-    def __init__(self, db: Database, llm: LLM, search: Search, settings: Settings, confluence_transport=None):
+    def __init__(self, db: Database, llm: LLM, search: Search, settings: Settings, confluence_transport=None,
+                 tracer: Tracer | None = None):
         self.db, self.llm, self.search, self.settings = db, llm, search, settings
         self.confluence_transport = confluence_transport
+        self.tracer = tracer or Tracer(None)
         self._wake, self._stop = threading.Event(), threading.Event()
         self._thread: threading.Thread | None = None
 
@@ -66,23 +70,26 @@ class Worker:
                 con.execute("UPDATE jobs SET log = log || %s WHERE id=%s", (line + "\n", job["id"]))
 
         status = "done"
-        try:
-            if job["kind"] == "build":
-                report = WikiBuilder(self.db, self.llm, self.search, self.settings, log).build()
-                if report.failed:
-                    status = "failed"
-            elif job["kind"] == "changes":
-                change_requests.analyse(self.db, self.llm, self.search.embedder, job["payload"]["id"],
-                                        self.settings.build_effort, log)
-            else:
-                self._confluence(job["payload"], job["created_by"], log)
-        except (ParseError, LLMError) as exc:
-            status = "failed"
-            log(str(exc))
-        except Exception:
-            status = "failed"
-            logger.exception("Job %s lỗi", job["id"])
-            log("Lỗi không mong muốn, xem log máy chủ.")
+        with self.tracer.record("job", JOB_NAMES[job["kind"]], job["created_by"]):
+            try:
+                if job["kind"] == "build":
+                    report = WikiBuilder(self.db, self.llm, self.search, self.settings, log).build()
+                    if report.failed:
+                        status = "failed"
+                elif job["kind"] == "changes":
+                    change_requests.analyse(self.db, self.llm, self.search.embedder, job["payload"]["id"],
+                                            self.settings.build_effort, log)
+                else:
+                    self._confluence(job["payload"], job["created_by"], log)
+            except (ParseError, LLMError) as exc:
+                status = "failed"
+                log(str(exc))
+            except Exception:
+                status = "failed"
+                logger.exception("Job %s lỗi", job["id"])
+                log("Lỗi không mong muốn, xem log máy chủ.")
+            if status == "failed":
+                failed("Việc nền bị lỗi, xem trang Tiến trình.")
         with self.db.connect() as con:
             con.execute("UPDATE jobs SET status=%s, finished_at=now() WHERE id=%s", (status, job["id"]))
         return True

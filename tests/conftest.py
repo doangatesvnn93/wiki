@@ -45,6 +45,7 @@ def make_app(tmp_path, monkeypatch, llm, database):
         monkeypatch.delenv(name, raising=False)
     monkeypatch.setenv("DATA_DIR", str(tmp_path / "data"))
     monkeypatch.setenv("DATABASE_URL", database)
+    monkeypatch.setenv("TRACE_DIR", str(tmp_path / "logs"))
     apps = []
 
     def make(**kwargs):

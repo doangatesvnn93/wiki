@@ -77,6 +77,19 @@ python -m app.cli check    # kiểm tra lại mọi trang, không tốn token
 
 Token này quyết định trang nào lấy được, và nội dung lấy về thì mọi người dùng portal đều đọc được. Nên dùng tài khoản chỉ xem được đúng các không gian cần thiết.
 
+## Nhật ký chạy
+
+Mỗi câu hỏi, việc nền và lệnh ghi dữ liệu được ghi từng bước: API, node LangGraph, tìm kiếm, SQL, embedding, LLM.
+
+```bash
+docker compose logs -f wiki      # tóm tắt: mỗi bước một dòng, kèm thời gian và số token
+ls logs/$(date +%F)              # mỗi lượt chạy một file, có đủ prompt, câu trả lời thô, SQL và tham số
+```
+
+Tên file có dạng `giờ-loại-mã.log`; loại là `ask` (hỏi đáp), `job` (dựng wiki, đọc yêu cầu thay đổi) hoặc `api`. Cuối file có bảng tóm tắt thời gian từng bước. Thời gian của LLM được tách thành nạp model, đọc prompt và sinh chữ. Kết quả SQL chỉ ghi 5 dòng đầu.
+
+File có nội dung tài liệu và câu hỏi, nằm trong `logs/` trên máy chạy portal và không gửi đi đâu; LangSmith bị tắt trong code. Tự xoá sau 7 ngày (`TRACE_DAYS`), tắt bằng `TRACE=off`. Xoá tài liệu không xoá nội dung đã nằm trong nhật ký.
+
 ## Dữ liệu đi đâu
 
 Wiki, câu hỏi và tài khoản nằm trong PostgreSQL (volume `db-data`), file gốc trong volume `wiki-files`. Với Ollama, nội dung không ra khỏi máy. Với Claude, nội dung tài liệu và câu hỏi được gửi tới Claude API khi dựng wiki và trả lời. Model mặc định `claude-opus-5-6` yêu cầu Anthropic lưu dữ liệu 30 ngày; tổ chức cần zero data retention đặt `CLAUDE_MODEL=claude-opus-5-5`. LangSmith tắt theo mặc định; đặt `LANGSMITH_TRACING=true` sẽ gửi cả nội dung tài liệu tới LangSmith. Hãy xác nhận với bộ phận bảo mật trước khi tải tài liệu nội bộ lên.

@@ -3,6 +3,7 @@ import jwt
 from fastapi import Depends, HTTPException, Request
 
 from .config import Settings
+from .trace import identify
 
 ROLES = ("viewer", "editor", "admin")
 
@@ -38,7 +39,9 @@ def current_user(request: Request) -> dict:
     scheme, _, token = request.headers.get("authorization", "").partition(" ")
     if scheme.lower() != "bearer" or not token:
         raise HTTPException(401, "Bạn cần đăng nhập.")
-    return request.app.state.verifier.verify(token)
+    user = request.app.state.verifier.verify(token)
+    identify(user["username"])
+    return user
 
 
 def require(role: str):

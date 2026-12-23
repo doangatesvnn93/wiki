@@ -5,12 +5,14 @@ from pathlib import Path
 from psycopg.rows import dict_row
 from psycopg_pool import ConnectionPool
 
+from .trace import TracedCursor
+
 MIGRATIONS = Path(__file__).parent / "migrations"
 
 
 class Database:
     def __init__(self, url: str):
-        self.pool = ConnectionPool(url, min_size=1, max_size=20, kwargs={"row_factory": dict_row}, open=True)
+        self.pool = ConnectionPool(url, min_size=1, max_size=20, kwargs={"row_factory": dict_row, "cursor_factory": TracedCursor}, open=True)
         self.migrate()
 
     @contextmanager

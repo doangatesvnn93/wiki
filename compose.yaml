@@ -43,9 +43,11 @@ services:
       DATABASE_URL: postgresql://wiki:${POSTGRES_PASSWORD:-wiki}@db:5432/wiki
       KEYCLOAK_URL: http://localhost:${KEYCLOAK_PORT:-8180}
       KEYCLOAK_INTERNAL_URL: http://keycloak:8080
+      TRACE_DIR: /logs
+      TZ: ${TIMEZONE:-Asia/Ho_Chi_Minh}
       OLLAMA_BASE_URL: ${OLLAMA_BASE_URL:-http://host.docker.internal:11434}
     extra_hosts: ["host.docker.internal:host-gateway"]
-    volumes: ["wiki-files:/data"]
+    volumes: ["wiki-files:/data", "./logs:/logs"]
     ports: ["127.0.0.1:${WIKI_PORT:-8000}:8000"]
     depends_on: { db: { condition: service_healthy } }
 

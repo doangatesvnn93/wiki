@@ -18,6 +18,7 @@ from langchain_ollama import ChatOllama
 
 from .config import Settings
 from .search import fold
+from .trace import LLMRecorder
 
 T = TypeVar("T", bound=pydantic.BaseModel)
 
@@ -83,7 +84,8 @@ class ClaudeLLM:
         # hạ max_tokens xuống 4096. streaming tránh hết thời gian chờ khi kết quả dài.
         return ChatAnthropic(model=self.model, max_tokens=max_tokens, streaming=True, thinking={"type": "adaptive"},
                              output_config={"effort": effort}, betas=FALLBACK["betas"],
-                             model_kwargs={"fallbacks": FALLBACK["fallbacks"]})
+                             model_kwargs={"fallbacks": FALLBACK["fallbacks"]},
+                             callbacks=[LLMRecorder(self.model, max_tokens=max_tokens, effort=effort)])
 
     def structured(self, system: str, prompt: str, schema: type[T], effort: str) -> T:
         # json_schema: Opus 5.5 trở lên không cho ép gọi tool, cách mặc định của LangChain.
@@ -152,7 +154,8 @@ class OllamaLLM:
 
     def _chat(self) -> ChatOllama:
         return ChatOllama(model=self.model, base_url=self.base_url, num_ctx=self.num_ctx, num_predict=self.num_ctx // 3,
-                          temperature=0.1, reasoning=False, client_kwargs={"timeout": 900})
+                          temperature=0.1, reasoning=False, client_kwargs={"timeout": 900},
+                          callbacks=[LLMRecorder(self.model, num_ctx=self.num_ctx, num_predict=self.num_ctx // 3, temperature=0.1)])
 
     def _readable(self, exc: Exception) -> LLMError:
         if isinstance(exc, ollama.ResponseError):

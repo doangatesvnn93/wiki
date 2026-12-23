@@ -17,6 +17,7 @@ from .config import Settings
 from .db import Database
 from .llm import LLM, LLMError
 from .search import Search, index_page, slugify
+from .trace import node
 from .verify import check_page, tidy
 
 CATEGORIES = ["Quy trình", "Quy định", "Sản phẩm", "Hệ thống", "Biểu mẫu", "Thuật ngữ", "Khác"]
@@ -134,11 +135,11 @@ class WikiBuilder:
 
     def _build_graph(self):
         g = StateGraph(BuildState)
-        g.add_node("embed", self._embed)
-        g.add_node("load", self._load)
-        g.add_node("plan", self._plan)
-        g.add_node("clean", self._clean)
-        g.add_node("page", self._page)
+        g.add_node("embed", node("embed", self._embed))
+        g.add_node("load", node("load", self._load))
+        g.add_node("plan", node("plan", self._plan))
+        g.add_node("clean", node("clean", self._clean))
+        g.add_node("page", node("page", self._page))
         g.add_edge(START, "embed")
         g.add_edge("embed", "load")
         g.add_conditional_edges("load", self._more_batches, ["plan", "clean"])
@@ -149,10 +150,10 @@ class WikiBuilder:
 
     def _page_graph(self):
         g = StateGraph(PageState)
-        g.add_node("write", self._write)
-        g.add_node("check", self._check)
-        g.add_node("repair", self._repair)
-        g.add_node("save", self._save_node)
+        g.add_node("write", node("write", self._write))
+        g.add_node("check", node("check", self._check))
+        g.add_node("repair", node("repair", self._repair))
+        g.add_node("save", node("save", self._save_node))
         g.add_edge(START, "write")
         g.add_edge("write", "check")
         g.add_conditional_edges("check", self._after_check, ["repair", "save"])
