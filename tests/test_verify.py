@@ -57,3 +57,10 @@ def test_tidy_keeps_real_conflicts_and_normal_pages():
 
 def test_link_that_is_not_a_slug_is_reported():
     assert check_page("Xem [[Tên tài liệu]] [#1].", {1: "Xem"}, {"phi"})
+
+
+def test_tidy_drops_only_self_numbered_source_list():
+    page = "## Phí\n\nPhí 5 đồng [#1]."
+    assert tidy(page + "\n\n## Tài liệu tham khảo\n- [1] Quy định phí\n- [2] Phạm vi", set()) == page
+    real = page + "\n\n## Tài liệu tham khảo\n\n- Thông tư 39 [#1]\n- [2] Phạm vi"
+    assert tidy(real, set()) == real

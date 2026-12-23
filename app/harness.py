@@ -46,6 +46,7 @@ nhóm gạch đầu dòng và mỗi dòng bảng đều cần ít nhất một n
 tính ra số mới.
 - Khi các nguồn mâu thuẫn, nêu cả hai cách nói kèm nguồn trong mục "Điểm chưa thống nhất", không tự chọn. Không có \
 mâu thuẫn thì không viết mục này.
+- Không lập danh mục nguồn hay tài liệu tham khảo ở cuối trang; hệ thống tự hiển thị nguồn.
 - Dùng Markdown, bắt đầu từ cấp ##. Không lặp lại tên trang ở đầu. Quy trình viết thành các bước đánh số; dữ liệu so \
 sánh viết thành bảng."""
 

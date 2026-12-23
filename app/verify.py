@@ -43,11 +43,15 @@ NO_CONFLICT = re.compile(r"""(?mix)^\#{2,6}[^\n]*chưa\ thống\ nhất[^\n]*\n\
     không\ (?:có|phát\ hiện)\ (?:điểm\ |nội\ dung\ |thông\ tin\ )?(?:nào\ )?(?:chưa\ thống\ nhất|mâu\ thuẫn)
     (?:\ (?:nào|trong|giữa)[^\n\d,:;]*?)?(?:[ .]|\[\#\d+\])*(?=\n|\Z)""")
 
+# Danh mục nguồn model tự đánh số "- [1] Tên mục". Mục có trích dẫn [#id] thật thì không khớp, nên được giữ.
+OWN_SOURCE_LIST = re.compile(r"(?mi)^#{2,6}\s+(?:tài liệu tham khảo|nguồn(?: tham khảo| trích dẫn)?|trích dẫn)\s*:?[ \t]*\n(?:\s*(?:[-*]\s+)?\[\d+\][^\n#]*(?:\n|\Z))+\s*\Z")
+
 
 def tidy(body: str, slugs: set[str]) -> str:
     """Sửa lỗi trình bày hay gặp ở model nhỏ trước khi kiểm tra. Chỉ đụng tới cách trình bày, không đụng nội dung."""
     body = CITES_AFTER_ROW.sub(lambda m: f"{m[1]} {m[2].strip(' ,;')} |", body)  # trích dẫn nằm ngoài bảng
     body = NO_CONFLICT.sub("", body)  # mục chỉ để nói là không có gì
+    body = OWN_SOURCE_LIST.sub("", body)
     lines = []
     for line in body.splitlines():
         if LINK.search(line) and not re.search(r"\w", CITE.sub("", LINK.sub("", line))):
