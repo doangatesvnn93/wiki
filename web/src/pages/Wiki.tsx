@@ -36,7 +36,7 @@ function render(page: WikiPageDetail): string {
   const slugs = new Set(page.slugs);
   return page.body
     .replace(/\s*\[#(\d+)\]/g, (_, id) => { const s = sources.get(+id); return s ? citeLink(s.n, s.path) : ""; })
-    .replace(/\[\[([a-z0-9-]+)(?:\|([^\]]+))?\]\]/g, (_, slug, label) => (slugs.has(slug) ? `[${label ?? slug}](/wiki/${slug})` : label ?? slug));
+    .replace(/\[\[([^\]|]+)(?:\|([^\]]+))?\]\]/g, (_, slug, label) => (slugs.has(slug) ? `[${label ?? slug}](/wiki/${slug})` : label ?? slug));
 }
 
 export function WikiView() {

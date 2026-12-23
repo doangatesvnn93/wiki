@@ -17,7 +17,7 @@ from .config import Settings
 from .db import Database
 from .llm import LLM, LLMError
 from .search import Search, index_page, slugify
-from .verify import check_page
+from .verify import check_page, tidy
 
 CATEGORIES = ["Quy trình", "Quy định", "Sản phẩm", "Hệ thống", "Biểu mẫu", "Thuật ngữ", "Khác"]
 
@@ -42,10 +42,12 @@ WRITE_SYSTEM = RULES + """
 Việc của bạn: viết một trang wiki từ các đoạn nguồn.
 - Chỉ dùng thông tin có trong các đoạn nguồn. Giữ đủ điều kiện, ngoại lệ, con số, thời hạn, vai trò thực hiện.
 - Sau mỗi ý, ghi nguồn bằng [#id] của đoạn chứa ý đó, ví dụ: Hồ sơ được duyệt trong 2 ngày [#12]. Mỗi đoạn văn, mỗi \
-nhóm gạch đầu dòng và mỗi dòng bảng đều cần ít nhất một nguồn. Mọi con số phải có trong đoạn được ghi nguồn; không tự \
+nhóm gạch đầu dòng và mỗi dòng bảng đều cần ít nhất một nguồn; với bảng, ghi nguồn bên trong ô cuối của dòng. Mọi con số phải có trong đoạn được ghi nguồn; không tự \
 tính ra số mới.
-- Khi các nguồn mâu thuẫn, nêu cả hai cách nói kèm nguồn trong mục "Điểm chưa thống nhất", không tự chọn.
-- Liên kết sang trang khác bằng [[slug|chữ hiển thị]], chỉ với slug có trong <trang_khac>.
+- Khi các nguồn mâu thuẫn, nêu cả hai cách nói kèm nguồn trong mục "Điểm chưa thống nhất", không tự chọn. Không có \
+mâu thuẫn thì không viết mục này.
+- Liên kết sang trang khác bằng [[slug|chữ hiển thị]], chỉ với slug có trong <trang_khac>. Đặt liên kết \
+ngay trong câu, không lập mục liên kết riêng.
 - Dùng Markdown, bắt đầu từ cấp ##. Không lặp lại tên trang ở đầu. Quy trình viết thành các bước đánh số; dữ liệu so \
 sánh viết thành bảng."""
 
@@ -329,10 +331,11 @@ class WikiBuilder:
         return self.llm.structured(WRITE_SYSTEM, prompt, Draft, self.settings.build_effort).body
 
     def _check(self, state: PageState) -> dict:
-        issues = check_page(state["draft"], state["sources"], state["slugs"])
+        draft = tidy(state["draft"], state["slugs"])
+        issues = check_page(draft, state["sources"], state["slugs"])
         if "body" in state and len(issues) > len(state["issues"]):
             return {}  # bản sửa tệ hơn thì giữ bản cũ
-        return {"body": state["draft"], "issues": issues}
+        return {"body": draft, "issues": issues}
 
     def _after_check(self, state: PageState) -> str:
         # Bản nháp cộng nguồn phải vừa một lần gọi; trang quá dài thì để BA duyệt.

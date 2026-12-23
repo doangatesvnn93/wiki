@@ -1,4 +1,4 @@
-from app.verify import check_page
+from app.verify import check_page, tidy
 
 SRC = {1: "Hạn mức\n5.000.000 đồng từ 05/2024, phí 0,5%", 2: "Duyệt trong 2 ngày"}
 
@@ -21,3 +21,38 @@ def test_each_failure_is_reported():
     # Số có thật nhưng nằm ở đoạn khác với đoạn được trích
     assert "5000000" in check("Hạn mức 5.000.000 [#2]")[0]
     assert "Thiếu trích dẫn" in check("| A | B |\n|---|---|\n| x | y [#1] |\n| z | t |")[0]
+
+
+def test_tidy_fixes_layout_only():
+    body = """## Hạn mức
+
+| Gói | Mỗi ngày |
+| --- | --- |
+| Cơ bản | 100 |[#3]
+| Nâng cao | 500 | [#3], [#4].
+
+Xem [[phi|Biểu phí]] và [[Tên tài liệu|quy định cũ]] [#3].
+
+## Điểm chưa thống nhất
+Không có điểm chưa thống nhất [#3].
+
+## Liên kết
+
+- [[Mẫu - Quy định|Quy định]] [#1]"""
+    assert tidy(body, {"phi"}) == """## Hạn mức
+
+| Gói | Mỗi ngày |
+| --- | --- |
+| Cơ bản | 100 [#3] |
+| Nâng cao | 500 [#3], [#4] |
+
+Xem [[phi|Biểu phí]] và quy định cũ [#3]."""
+
+
+def test_tidy_keeps_real_conflicts_and_normal_pages():
+    body = "## Điểm chưa thống nhất\n\nKhông có quy định thống nhất: mâu thuẫn về phí [#1].\n\n## Phí\n\n### Chuyển khoản\n\nPhí 5 đồng [#1].\n\n## Điểm chưa thống nhất\n\nKhông rõ phí là 5 hay 7 đồng [#1] [#2]."
+    assert tidy(body, set()) == body
+
+
+def test_link_that_is_not_a_slug_is_reported():
+    assert check_page("Xem [[Tên tài liệu]] [#1].", {1: "Xem"}, {"phi"})

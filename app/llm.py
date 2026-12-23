@@ -215,8 +215,10 @@ def closest_passage(claim: str, text: str) -> str:
     """Câu hoặc dòng trong nguồn trùng nhiều chữ nhất với ý vừa viết. Claude tự trả về đoạn trích, Ollama thì không."""
     claim = re.split(r"(?<=[.!?])\s|\n", claim.strip())[-1]
     words = set(fold(claim).split())
+    # Con số nhận ra đúng dòng của bảng, nên nặng hơn chữ: dòng tiêu đề cột thường trùng nhiều chữ hơn.
+    weight = {w: 3 if w[0].isdigit() else 1 for w in words}
     parts = [p.strip() for p in re.split(r"(?<=[.!?;])\s+|\n+", text) if len(p.strip()) > 3] or [text]
-    return max(parts, key=lambda p: len(words & set(fold(p).split())) / (5 + len(fold(p).split())))
+    return max(parts, key=lambda p: sum(weight[w] for w in words & set(fold(p).split())) / (5 + len(fold(p).split())))
 
 
 def create_llm(settings: Settings) -> LLM:

@@ -6,7 +6,7 @@ có trích dẫn, mọi con số có mặt trong đúng đoạn được trích,
 import re
 
 CITE = re.compile(r"\[#(\d+)\]")
-LINK = re.compile(r"\[\[([a-z0-9-]+)(?:\|([^\]]+))?\]\]")
+LINK = re.compile(r"\[\[([^\]|]+)(?:\|([^\]]+))?\]\]")
 NUMBER = re.compile(r"\d+(?:[.,:/]\d+)*")
 
 
@@ -35,6 +35,35 @@ def _blocks(body: str) -> list[str]:
         else:
             blocks.append("\n".join(lines))
     return blocks
+
+
+CITES_AFTER_ROW = re.compile(r"(?m)^(\s*\|.*?)\s*\|\s*((?:\[#\d+\][ ,;]*)+)\.?[ \t]*$")
+# Chỉ khớp câu nói thẳng là không có mâu thuẫn; mục có nội dung thật phải được giữ.
+NO_CONFLICT = re.compile(r"""(?mix)^\#{2,6}[^\n]*chưa\ thống\ nhất[^\n]*\n\s*(?:[-*]\ )?
+    không\ (?:có|phát\ hiện)\ (?:điểm\ |nội\ dung\ |thông\ tin\ )?(?:nào\ )?(?:chưa\ thống\ nhất|mâu\ thuẫn)
+    (?:\ (?:nào|trong|giữa)[^\n\d,:;]*?)?(?:[ .]|\[\#\d+\])*(?=\n|\Z)""")
+
+
+def tidy(body: str, slugs: set[str]) -> str:
+    """Sửa lỗi trình bày hay gặp ở model nhỏ trước khi kiểm tra. Chỉ đụng tới cách trình bày, không đụng nội dung."""
+    body = CITES_AFTER_ROW.sub(lambda m: f"{m[1]} {m[2].strip(' ,;')} |", body)  # trích dẫn nằm ngoài bảng
+    body = NO_CONFLICT.sub("", body)  # mục chỉ để nói là không có gì
+    lines = []
+    for line in body.splitlines():
+        broken = [m for m in LINK.finditer(line) if m[1] not in slugs]
+        rest = CITE.sub("", LINK.sub("", line))
+        if broken and len(broken) == len(LINK.findall(line)) and not re.search(r"\w", rest):
+            continue  # dòng chỉ gồm liên kết hỏng
+        lines.append(LINK.sub(lambda m: m[0] if m[1] in slugs else m[2] or m[1], line))
+    kept = []
+    for line in reversed(lines):  # bỏ tiêu đề không còn nội dung bên dưới
+        level = re.match(r"(#{1,6})\s", line)
+        below = next((l for l in reversed(kept) if l.strip()), None)
+        next_level = re.match(r"(#{1,6})\s", below) if below else None
+        if level and (below is None or next_level and len(next_level[1]) <= len(level[1])):
+            continue
+        kept.append(line)
+    return re.sub(r"\n{3,}", "\n\n", "\n".join(reversed(kept))).strip()
 
 
 def check_page(body: str, sources: dict[int, str], slugs: set[str]) -> list[str]:
