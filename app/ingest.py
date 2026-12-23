@@ -9,6 +9,7 @@ from typing import Literal
 
 from pydantic import BaseModel
 
+from .changes import looks_like_changes
 from .chunking import make_chunks
 from .db import Database
 from .parsers import Block, Parsed, ParseError
@@ -16,6 +17,10 @@ from .parsers.docx import parse_docx
 from .parsers.pdf import parse_pdf
 from .search import fold
 from .versions import Choice, compare, flatten, looks_partial, merge, outline
+
+# Mọi file đang được giữ, để không xoá nhầm file còn nơi khác dùng.
+FILES = """SELECT document_id, file_path FROM document_versions WHERE file_path IS NOT NULL
+           UNION SELECT document_id, file_path FROM change_requests"""
 
 
 class DocumentMissing(Exception):
@@ -160,7 +165,7 @@ def plan_update(db: Database, doc_id: int, new: Parsed, update: Update) -> tuple
     old_root, new_root = outline(base["parsed"].blocks), outline(new.blocks)
     suggested = "merge" if looks_partial(old_root, new_root) else "overwrite"
     mode = update.mode or suggested
-    preview = {"mode": mode, "suggested": suggested, "base_version": base["version"], "warnings": new.warnings,
+    preview = {"mode": mode, "suggested": "changes" if looks_like_changes(new.blocks) else suggested, "base_version": base["version"], "warnings": new.warnings,
                "sections": [{"index": s.index, "path": s.path} for s in old_root.walk()], "items": [], "unresolved": []}
     if mode == "merge":
         merged = merge(old_root, new_root, update.choices, update.remove)
@@ -183,18 +188,20 @@ def apply_update(db: Database, doc_id: int, new: Parsed, update: Update, *, file
     merged = preview["mode"] == "merge"
     warnings = list(dict.fromkeys(base["warnings"] + new.warnings)) if merged else new.warnings
     note = f"Sửa {preview['changed']}, thêm {preview['added']}, xoá {preview['removed']} mục"
-    return _replace(db, base, update.base_version, blocks, warnings, user=user, action=preview["mode"], filename=filename,
+    return replace_content(db, base, update.base_version, blocks, warnings, user=user, action=preview["mode"], filename=filename,
                     file_path=store(), merged=merged, note=note)
 
 
 def restore_version(db: Database, doc_id: int, version: int, base_version: int, user: str) -> dict:
     """Lấy lại nội dung một bản cũ thành bản mới nhất; các bản ở giữa vẫn còn trong lịch sử."""
     old = get_version(db, doc_id, version)
-    return _replace(db, old, base_version, old["parsed"].blocks, old["warnings"], user=user, action="restore",
+    return replace_content(db, old, base_version, old["parsed"].blocks, old["warnings"], user=user, action="restore",
                     filename=old["filename"], file_path=old["file_path"], merged=old["merged"], note=f"Khôi phục từ bản {version}")
 
 
-def _replace(db: Database, seen: dict, base_version: int | None, blocks: list[Block], warnings: list[str], **details) -> dict:
+def replace_content(db: Database, seen: dict, base_version: int | None, blocks: list[Block], warnings: list[str],
+                    **details) -> dict:
+    """Ghi bản mới nếu tài liệu vẫn đang ở `base_version`."""
     with db.connect() as con:
         _lock(con, seen["source_type"], seen["source_ref"])
         doc = con.execute("SELECT * FROM documents WHERE id=%s", (seen["document_id"],)).fetchone()
@@ -207,13 +214,11 @@ def _replace(db: Database, seen: dict, base_version: int | None, blocks: list[Bl
 
 def delete_document(db: Database, doc_id: int) -> bool:
     with db.connect() as con:
-        paths = {r["file_path"] for r in con.execute(
-            "SELECT file_path FROM document_versions WHERE document_id=%s AND file_path IS NOT NULL", (doc_id,))}
+        paths = {r["file_path"] for r in con.execute(f"SELECT file_path FROM ({FILES}) f WHERE document_id=%s", (doc_id,))}
         _drop_chunks(con, [r["id"] for r in con.execute("SELECT id FROM chunks WHERE document_id=%s", (doc_id,))])
         if not con.execute("DELETE FROM documents WHERE id=%s", (doc_id,)).rowcount:
             return False
-        shared = {r["file_path"] for r in con.execute(
-            "SELECT file_path FROM document_versions WHERE file_path=ANY(%s)", (list(paths),))}
+        shared = {r["file_path"] for r in con.execute(f"SELECT file_path FROM ({FILES}) f WHERE file_path=ANY(%s)", (list(paths),))}
     for path in paths - shared:
         Path(path).unlink(missing_ok=True)
     return True

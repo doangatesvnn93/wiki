@@ -1,6 +1,7 @@
 """LLM, embedding và máy chủ đăng nhập giả: đủ để chạy toàn bộ luồng mà không cần dịch vụ ngoài."""
 import re
 
+from app.changes import Found, FoundChanges
 from app.harness import Draft, Plan, PlannedPage, SkippedChunk
 from app.llm import Citation, Text
 from app.qa import Queries
@@ -25,6 +26,8 @@ class FakeLLM:
         self.calls.append((schema.__name__, prompt))
         if schema is Queries:
             return Queries(queries=[prompt.split("Câu hỏi: ")[-1]])
+        if schema is FoundChanges:
+            return self._changes(prompt)
         chunks = [(int(i), h, t) for i, h, t in DOAN.findall(prompt)]
         if schema is Plan:
             groups, skipped = {}, []
@@ -44,6 +47,18 @@ class FakeLLM:
             self.corrupt -= 1
             body += f"\n\nPhí là 987654 đồng [#{chunks[0][0]}]."
         return Draft(body="## Nội dung\n\n" + body)
+
+    @staticmethod
+    def _changes(prompt):
+        """Ghép dòng hiện trạng với dòng sửa thành theo thứ tự xuất hiện."""
+        def numbers(pattern):
+            return [int(n) for n in re.findall(rf"^\[(\d+)\] {pattern}", prompt, re.M | re.I)]
+        old = numbers(r"(?:\(cột hiện trạng\) |hiện trạng:)")
+        new = numbers(r"(?:\(cột sửa thành\) |sửa thành:)")
+        steps = re.findall(r"Bước \d+", prompt)
+        return FoundChanges(changes=[
+            *(Found(step=s, kind="replace", current=[a], new=[b], current_part="", new_part="") for a, b, s in zip(old, new, steps)),
+            *(Found(step="", kind="add", current=[], new=[n], current_part="", new_part="") for n in numbers("Bổ sung:"))])
 
     @staticmethod
     def _cite(text, i):

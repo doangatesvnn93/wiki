@@ -12,6 +12,7 @@ from fastapi.responses import FileResponse, JSONResponse, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field, ValidationError
 
+from . import change_requests
 from .auth import TokenVerifier, current_user, require
 from .config import load_settings
 from .db import Database
@@ -198,6 +199,44 @@ def create_app(llm: LLM | None = None, embedder: Embedder | None = None, start_w
     @app.post("/api/documents/{doc_id}/versions/{version}/restore")
     def restore(doc_id: int, version: int, data: Restore, user=editor):
         return rebuild_if_changed(restore_version(db, doc_id, version, data.base_version, user["username"]), user)
+
+    # --- Yêu cầu thay đổi: hiện trạng, sửa thành ---
+
+    @app.post("/api/documents/{doc_id}/changes")
+    def request_changes(doc_id: int, file: UploadFile, user=editor):
+        with received(file) as (filename, _type, parsed, keep):
+            request_id = change_requests.create(db, doc_id, parsed, filename=filename, store=keep, user=user["username"])
+        worker.enqueue("changes", user["username"], {"id": request_id})
+        return {"id": request_id}
+
+    @app.get("/api/documents/{doc_id}/changes")
+    def open_changes(doc_id: int, _=editor):
+        """Các yêu cầu chưa kết thúc của một tài liệu."""
+        return rows("""SELECT id, filename, status, effective_date, created_by, created_at FROM change_requests
+                       WHERE document_id=%s AND status=ANY(%s) ORDER BY id DESC""", doc_id, list(change_requests.OPEN))
+
+    @app.get("/api/changes/{request_id}")
+    def change_request(request_id: int, _=editor):
+        return change_requests.view(db, request_id)
+
+    @app.put("/api/changes/{request_id}")
+    def review_changes(request_id: int, data: change_requests.Review, _=editor):
+        change_requests.review(db, request_id, data)
+        return change_requests.view(db, request_id)
+
+    @app.post("/api/changes/{request_id}/{action}")
+    def act_on_changes(request_id: int, action: Literal["apply", "relocate", "retry", "back"], user=editor):
+        if action == "apply":
+            result = change_requests.approve(db, request_id, user["username"], settings.timezone)
+            return result if result["scheduled"] else rebuild_if_changed(result, user)
+        if action == "relocate":
+            change_requests.relocate(db, search.embedder, request_id)
+        elif action == "retry":
+            change_requests.retry(db, request_id)
+            worker.enqueue("changes", user["username"], {"id": request_id})
+        else:
+            change_requests.step_back(db, request_id)
+        return change_requests.view(db, request_id)
 
     def version_file(doc_id: int, version: int | None, uploaded: bool = False):
         """File của một bản. Bản gộp được xuất ra DOCX; `uploaded`: lấy file sửa đổi đã tải lên cho bản đó."""

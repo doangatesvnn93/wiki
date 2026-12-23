@@ -4,6 +4,7 @@ import { Link, useNavigate, useParams, useSearchParams } from "react-router";
 import { download, get, send, upload, type Doc, type DocDetail } from "../api";
 import { useCanEdit } from "../App";
 import { Action, Failure, place, Prose, Tag, when } from "../ui";
+import { OpenChangeList } from "./Changes";
 
 const KIND = { docx: "DOCX", pdf: "PDF", confluence: "Confluence" };
 
@@ -94,6 +95,7 @@ export function DocumentView() {
       {canEdit && <Link to={`/tai-lieu/${doc.id}/phien-ban`}>Lịch sử phiên bản</Link>}
       {doc.source_url && <a href={doc.source_url} target="_blank" rel="noopener noreferrer">Mở trên Confluence</a>}</div>
     {canEdit && doc.source_type !== "confluence" && <p><Link className="btn" to={`/tai-lieu/${doc.id}/cap-nhat`}>Cập nhật phiên bản</Link></p>}
+    {canEdit && <OpenChangeList docId={doc.id} />}
     {doc.warnings.map((w) => <div key={w} className="notice">{w}</div>)}
     {wanted > 0 && !doc.chunks.some((c) => c.id === wanted) && <div className="notice">Đoạn được trích đã thay đổi trong bản mới của tài liệu.</div>}
     <div className="panel">{doc.chunks.map((c) => (

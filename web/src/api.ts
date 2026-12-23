@@ -16,7 +16,7 @@ export interface Doc {
 export interface Chunk { id: number; heading: string; page: number | null; text: string; state: string; skip_reason: string | null }
 export interface DocDetail extends Omit<Doc, "chunks"> { filename: string | null; merged: boolean; has_file: boolean; chunks: Chunk[] }
 export interface Version {
-  version: number; action: "upload" | "overwrite" | "merge" | "restore"; filename: string | null; merged: boolean; note: string;
+  version: number; action: "upload" | "overwrite" | "merge" | "change" | "restore"; filename: string | null; merged: boolean; note: string;
   created_by: string; created_at: string; has_file: boolean; readable: boolean;
 }
 export interface Changes {
@@ -29,15 +29,30 @@ export interface MergeItem {
   lines?: string[]; location?: string; fixed?: string;
 }
 export interface Preview extends Changes {
-  mode: "overwrite" | "merge"; suggested: "overwrite" | "merge"; base_version: number; warnings: string[]; identical: boolean;
+  mode: "overwrite" | "merge"; suggested: "overwrite" | "merge" | "changes"; base_version: number; warnings: string[]; identical: boolean;
   sections: { index: number; path: string }[]; items: MergeItem[]; unresolved: number[];
+}
+export type ChangeKind = "replace" | "add" | "remove";
+export interface Decision {
+  id: number; status: "pending" | "approve" | "skip"; kind: ChangeKind; start: number | null; end: number | null; text: string | null;
+}
+export interface OpenChanges {
+  id: number; filename: string; status: "queued" | "ready" | "failed" | "scheduled" | "applied" | "cancelled";
+  effective_date: string | null; created_by: string; created_at: string;
+}
+export interface Place { index: number; kind: "heading" | "line" | "cell"; section: string; text: string; beside: string }
+export interface ChangeRequest extends OpenChanges {
+  document_id: number; title: string; warnings: string[]; error: string; stale: boolean; problem: string;
+  changes: { id: number; step: string; kind: ChangeKind; current: string; text: string; unsplit: boolean; sure: boolean; targets: { start: number; end: number }[] }[];
+  unused: string[]; decisions: Decision[]; base_version: number; current: number; applied_version: number | null;
+  places: Place[]; preview: Changes | null;
 }
 export interface UpdateOptions {
   mode?: "overwrite" | "merge"; base_version?: number; remove?: number[];
   choices?: Record<number, { action: MergeAction; target: number | null }>;
 }
 export interface Job {
-  id: number; kind: "build" | "confluence"; status: "queued" | "running" | "done" | "failed"; log: string;
+  id: number; kind: "build" | "confluence" | "changes"; status: "queued" | "running" | "done" | "failed"; log: string;
   created_by: string; created_at: string;
 }
 export interface Gap { id: number; question: string; answer: string; answered: boolean; username: string; created_at: string }
@@ -88,6 +103,8 @@ function sendFile<T>(path: string, file: File, options?: UpdateOptions): Promise
 export const upload = (file: File) => sendFile<Saved>("/api/documents", file);
 export const previewUpdate = (id: number, file: File, options: UpdateOptions) => sendFile<Preview>(`/api/documents/${id}/preview`, file, options);
 export const applyUpdate = (id: number, file: File, options: UpdateOptions) => sendFile<Saved>(`/api/documents/${id}/versions`, file, options);
+
+export const startChanges = (id: number, file: File) => sendFile<{ id: number }>(`/api/documents/${id}/changes`, file);
 
 export async function download(path: string, name: string) {
   const url = URL.createObjectURL(await request(path).then((r) => r.blob()));

@@ -18,6 +18,7 @@ class Settings:
     build_effort: str
     answer_effort: str
     write_workers: int
+    timezone: str  # để biết đã tới ngày hiệu lực hay chưa
     embedding_model: str  # rỗng: tắt tìm theo ngữ nghĩa
     # Keycloak
     keycloak_url: str
@@ -65,6 +66,7 @@ def load_settings() -> Settings:
         answer_effort=env("ANSWER_EFFORT", "medium"),
         # Ollama trên một máy xử lý lần lượt; chạy song song chỉ làm mỗi trang chậm đi.
         write_workers=int(env("WRITE_WORKERS", "1" if provider == "ollama" else "4")),
+        timezone=env("TIMEZONE", "Asia/Ho_Chi_Minh"),
         embedding_model=env("EMBEDDING_MODEL"),
         keycloak_url=keycloak_url,
         keycloak_internal_url=env("KEYCLOAK_INTERNAL_URL", keycloak_url).rstrip("/"),

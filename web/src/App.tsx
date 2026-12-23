@@ -2,6 +2,7 @@ import { createContext, useContext, useState } from "react";
 import { Navigate, NavLink, Route, Routes } from "react-router";
 import { accountUrl, signOut, type Role, type User } from "./api";
 import Ask, { newChat, type Chat } from "./pages/Ask";
+import { ReviewChanges } from "./pages/Changes";
 import { DocumentList, DocumentView } from "./pages/Documents";
 import { Gaps, Jobs } from "./pages/Operations";
 import { UpdateDocument, VersionHistory } from "./pages/Versions";
@@ -38,6 +39,7 @@ export default function App({ me }: { me: User }) {
             <Route path="/tai-lieu/:id" element={<DocumentView />} />
             {editor && <Route path="/tai-lieu/:id/cap-nhat" element={<UpdateDocument />} />}
             {editor && <Route path="/tai-lieu/:id/phien-ban" element={<VersionHistory />} />}
+            {editor && <Route path="/thay-doi/:id" element={<ReviewChanges />} />}
             {editor && <Route path="/tien-trinh" element={<Jobs />} />}
             {editor && <Route path="/con-thieu" element={<Gaps />} />}
             <Route path="*" element={<Navigate to="/hoi" replace />} />

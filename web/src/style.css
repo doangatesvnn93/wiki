@@ -87,6 +87,12 @@ a.cite:hover { background: var(--accent); color: var(--accent-ink); }
 .choice { display: flex; gap: .6rem; align-items: flex-start; padding: .8rem 1rem; border: 1px solid var(--line); border-radius: 8px; cursor: pointer; }
 .choice:has(input:checked) { border-color: var(--accent); background: var(--accent-soft); }
 .choices { display: grid; grid-template-columns: repeat(auto-fit, minmax(16rem, 1fr)); gap: .7rem; border: 0; padding: 0; margin: 1rem 0; }
+.change { display: grid; gap: .5rem; }
+.change dl { margin: 0; display: grid; grid-template-columns: 11rem minmax(0, 1fr); gap: .35rem .8rem; }
+.change dt { color: var(--muted); font-size: .87rem; padding-top: .1rem; } .change dd { margin: 0; white-space: pre-wrap; overflow-wrap: anywhere; min-width: 0; }
+.change textarea { width: 100%; min-height: 2.8rem; field-sizing: content; }
+.change select { max-width: 100%; }
+.change[data-status=skip] dl { opacity: .55; }
 .excerpt { white-space: pre-wrap; overflow-wrap: anywhere; margin: .3rem 0 .6rem; }
 .row > select { max-width: 100%; min-width: 0; }
 .diff { margin: .5rem 0 0; font-size: .92rem; overflow-wrap: anywhere; }
@@ -101,6 +107,7 @@ summary { cursor: pointer; }
 label.check { font-size: .92rem; display: flex; align-items: center; gap: .4rem; }
 
 @media (max-width: 760px) {
+  .change dl { grid-template-columns: minmax(0, 1fr); gap: .1rem; } .change dd { margin-bottom: .5rem; }
   .shell { grid-template-columns: minmax(0, 1fr); grid-template-rows: auto 1fr; }
   .side { position: static; height: auto; flex-direction: row; overflow-x: auto; border-right: 0; border-bottom: 1px solid var(--line);
     padding: .5rem; align-items: center; }

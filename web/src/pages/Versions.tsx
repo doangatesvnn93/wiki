@@ -1,10 +1,10 @@
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { useRef, useState } from "react";
 import { Link, useNavigate, useParams } from "react-router";
-import { applyUpdate, download, get, previewUpdate, send, type Changes, type DocDetail, type MergeAction, type MergeItem, type Preview, type UpdateOptions, type Version } from "../api";
+import { applyUpdate, download, get, previewUpdate, send, startChanges, type Changes, type DocDetail, type MergeAction, type MergeItem, type Preview, type UpdateOptions, type Version } from "../api";
 import { Action, Failure, Tag, when } from "../ui";
 
-const ACTION = { upload: "Tải lên", overwrite: "Ghi đè", merge: "Gộp", restore: "Khôi phục" };
+const ACTION = { upload: "Tải lên", overwrite: "Ghi đè", merge: "Gộp", change: "Áp dụng thay đổi", restore: "Khôi phục" };
 const STATUS = { added: ["Thêm", ""], changed: ["Sửa", "warn"], removed: ["Xoá", "bad"] } as const;
 const LINE = { "+": "add", "-": "del", "…": "gap", " ": "" };
 const CHOICES: [MergeAction, string][] = [["replace", "Thay nội dung mục"], ["append", "Nối thêm vào mục"], ["add", "Thêm thành mục mới"], ["skip", "Bỏ qua"]];
@@ -17,7 +17,7 @@ const useDocument = () => {
 const Crumbs = ({ doc }: { doc: DocDetail }) =>
   <div className="small"><Link to="/tai-lieu">Tài liệu</Link> <span className="muted">›</span> <Link to={`/tai-lieu/${doc.id}`}>{doc.title}</Link></div>;
 
-function ChangeList({ diff }: { diff: Changes }) {
+export function ChangeList({ diff }: { diff: Changes }) {
   if (!diff.changes.length) return <p className="muted">Không có mục nào được sửa, thêm hoặc xoá.</p>;
   return <>
     <p className="muted">Sửa {diff.changed}, thêm {diff.added}, xoá {diff.removed} mục. Giữ nguyên {diff.same} mục.</p>
@@ -65,6 +65,7 @@ export function UpdateDocument() {
   const [preview, setPreview] = useState<Preview | null>(null);
   const [error, setError] = useState<Error | null>(null);
   const [busy, setBusy] = useState(false);
+  const [picked, setPicked] = useState<boolean | null>(null); // BA đã chọn hay bỏ cách "áp dụng thay đổi"
   if (missing) return <Failure error={missing} />;
   if (!doc) return null;
 
@@ -81,8 +82,8 @@ export function UpdateDocument() {
     }
     if (mine === turn.current) setBusy(false);
   };
-  const pick = (f?: File) => { if (f) { setFile(f); setPreview(null); load({}, f); } };
-  const setMode = (mode: "overwrite" | "merge") => load({ mode });
+  const pick = (f?: File) => { if (f) { setFile(f); setPreview(null); setPicked(null); load({}, f); } };
+  const setMode = (mode: "overwrite" | "merge") => { setPicked(false); load({ mode }); };
   const choose = (index: number) => (action: MergeAction, target: number | null) =>
     load({ ...options, mode: "merge", choices: { ...options.choices, [index]: { action, target } } });
   const toggle = (index: number) => {
@@ -94,6 +95,7 @@ export function UpdateDocument() {
     await Promise.all(["document", "documents", "versions", "pages", "page"].map((key) => client.invalidateQueries({ queryKey: [key] })));
     navigate(`/tai-lieu/${doc.id}/phien-ban`);
   };
+  const asChanges = picked ?? preview?.suggested === "changes";
   const asked = preview?.items.filter((i) => i.candidates.length > 0) ?? [];
   const matched = preview?.items.filter((i) => !i.candidates.length) ?? [];
   const waiting = preview?.unresolved.length ?? 0;
@@ -111,12 +113,19 @@ export function UpdateDocument() {
     {error && <Failure error={error} />}
     {preview && <>
       <fieldset className="choices" aria-label="Cách cập nhật">
-        <label className="choice"><input type="radio" name="mode" checked={preview.mode === "overwrite"} onChange={() => setMode("overwrite")} />
+        <label className="choice"><input type="radio" name="mode" checked={!asChanges && preview.mode === "overwrite"} onChange={() => setMode("overwrite")} />
           <span><strong>Ghi đè</strong> {preview.suggested === "overwrite" && <Tag>Gợi ý</Tag>}<br /><span className="small">File mới là tài liệu đầy đủ. Mục không còn trong file mới sẽ bị bỏ.</span></span></label>
-        <label className="choice"><input type="radio" name="mode" checked={preview.mode === "merge"} onChange={() => setMode("merge")} />
+        <label className="choice"><input type="radio" name="mode" checked={!asChanges && preview.mode === "merge"} onChange={() => setMode("merge")} />
           <span><strong>Gộp</strong> {preview.suggested === "merge" && <Tag>Gợi ý</Tag>}<br /><span className="small">File mới chỉ có các mục được sửa. Mục không nhắc tới được giữ nguyên.</span></span></label>
+        <label className="choice"><input type="radio" name="mode" checked={asChanges} onChange={() => setPicked(true)} />
+          <span><strong>Áp dụng thay đổi</strong> {preview.suggested === "changes" && <Tag>Gợi ý</Tag>}<br /><span className="small">File mới mô tả hiện trạng và nội dung sẽ sửa. AI tách từng thay đổi để bạn duyệt.</span></span></label>
       </fieldset>
       {preview.warnings.map((w) => <div key={w} className="notice">{w}</div>)}
+      {asChanges && <>
+        <p>AI đọc file và lập danh sách thay đổi, rồi tìm chỗ tương ứng trong tài liệu đang dùng. Nội dung mới được lấy nguyên văn từ file. Bạn duyệt từng thay đổi trước khi áp dụng. Việc này có thể mất vài phút.</p>
+        <div className="apply row"><Action run={async () => { const { id } = await startChanges(doc.id, file!); navigate(`/thay-doi/${id}`); }}>Tách các thay đổi</Action>
+          <Link className="btn ghost" to={`/tai-lieu/${doc.id}`}>Huỷ</Link></div></>}
+      {!asChanges && <>
       {preview.mode === "merge" && <>
         {preview.sections.length === 1 && <div className="notice">Bản đang dùng không có tiêu đề mục nào nên không gộp theo mục được. Hãy dùng Ghi đè, hoặc đặt kiểu Heading cho các tiêu đề trong Word.</div>}
         {asked.length > 0 && <><h2>Cần bạn chọn{waiting > 0 && ` (còn ${waiting})`}</h2>
@@ -137,7 +146,7 @@ export function UpdateDocument() {
         <Link className="btn ghost" to={`/tai-lieu/${doc.id}`}>Huỷ</Link>
         {waiting > 0 && <span className="small">Còn {waiting} mục cần bạn chọn cách xử lý.</span>}
         {!waiting && preview.identical && <span className="small">Nội dung giống hệt bản đang dùng nên không cần áp dụng.</span>}
-      </div>
+      </div></>}
     </>}
   </>;
 }

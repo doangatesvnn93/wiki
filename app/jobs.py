@@ -3,6 +3,7 @@ import json
 import logging
 import threading
 
+from . import change_requests
 from .config import Settings
 from .db import Database
 from .harness import WikiBuilder
@@ -52,6 +53,8 @@ class Worker:
                 self._wake.clear()
 
     def run_next(self) -> bool:
+        if change_requests.apply_due(self.db, self.settings.timezone):
+            self.enqueue("build", "tới ngày hiệu lực")
         with self.db.connect() as con:
             job = con.execute("SELECT * FROM jobs WHERE status='queued' ORDER BY id LIMIT 1 FOR UPDATE SKIP LOCKED").fetchone()
             if not job:
@@ -68,6 +71,9 @@ class Worker:
                 report = WikiBuilder(self.db, self.llm, self.search, self.settings, log).build()
                 if report.failed:
                     status = "failed"
+            elif job["kind"] == "changes":
+                change_requests.analyse(self.db, self.llm, self.search.embedder, job["payload"]["id"],
+                                        self.settings.build_effort, log)
             else:
                 self._confluence(job["payload"], job["created_by"], log)
         except (ParseError, LLMError) as exc:
