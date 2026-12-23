@@ -51,7 +51,7 @@ tài liệu -> đoạn -> phân trang -> viết trang -> kiểm tra -> xuất b�
 1. **Đọc**: tách tài liệu thành các đoạn, giữ mục và số trang. DOCX đọc cả bảng, tracked changes và content control.
 2. **Phân trang**: model xếp từng đoạn vào trang theo chủ đề, dùng lại trang đã có. Đoạn bị bỏ sót được hỏi lại một lần, sau đó hiện ở mục Tài liệu.
 3. **Viết**: mỗi trang được viết chỉ từ các đoạn của nó, có thể gộp nhiều tài liệu. Chỗ các nguồn mâu thuẫn được nêu rõ.
-4. **Kiểm tra** (`app/verify.py`, không dùng model): trích dẫn phải đúng nguồn, khối nội dung nào cũng có trích dẫn, mọi con số phải có trong đoạn được trích, liên kết phải tồn tại. Kiểm tra này bắt số sai và nguồn sai, nhưng không bắt được câu diễn giải sai ý.
+4. **Kiểm tra** (`app/verify.py`, không dùng model): trích dẫn phải đúng nguồn, khối nội dung nào cũng có trích dẫn, mọi con số phải có trong đoạn được trích, liên kết phải tồn tại. Model Ollama không được đặt liên kết giữa các trang, vì Qwen 8B hay bịa thêm câu để có chỗ đặt. Kiểm tra này bắt số sai và nguồn sai, nhưng không bắt được câu diễn giải sai ý.
 5. **Xuất bản**: trang đạt thì hiện ngay. Trang không đạt chờ BA duyệt, và chưa được dùng để trả lời.
 
 Tải lại file cùng tên là cập nhật: chỉ trang có đoạn thay đổi mới được viết lại. Trang BA đã sửa tay không bị ghi đè. Build bị ngắt sẽ chạy tiếp từ chỗ dừng.

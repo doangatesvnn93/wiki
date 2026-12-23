@@ -38,7 +38,8 @@ Không có điểm chưa thống nhất [#3].
 
 ## Liên kết
 
-- [[Mẫu - Quy định|Quy định]] [#1]"""
+- [[Mẫu - Quy định|Quy định]] [#1]
+[[phi|Biểu phí]]"""
     assert tidy(body, {"phi"}) == """## Hạn mức
 
 | Gói | Mỗi ngày |

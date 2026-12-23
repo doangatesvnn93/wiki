@@ -49,6 +49,7 @@ class Citation:
 
 class LLM(Protocol):
     max_chars: int  # lượng chữ nguồn tối đa cho một lần gọi
+    links: bool     # có cho model đặt liên kết giữa các trang không
 
     def structured(self, system: str, prompt: str, schema: type[T], effort: str) -> T: ...
 
@@ -68,6 +69,7 @@ def _readable(exc: anthropic.APIError) -> LLMError:
 
 class ClaudeLLM:
     max_chars = 200_000
+    links = True
 
     def __init__(self, model: str):
         self.model = model
@@ -137,6 +139,8 @@ Mỗi tài liệu có một số thứ tự. Sau mỗi ý, ghi số của tài l
 
 
 class OllamaLLM:
+    links = False  # Qwen 8B bịa thêm câu không có trong nguồn để có chỗ đặt liên kết, và verify.py không bắt được
+
     def __init__(self, model: str, base_url: str, num_ctx: int):
         self.model, self.base_url, self.num_ctx = model, base_url, num_ctx
         # Ollama tự cắt bỏ phần đầu của prompt dài quá num_ctx mà không báo lỗi, nên phải chặn từ trước.

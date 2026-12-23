@@ -50,10 +50,8 @@ def tidy(body: str, slugs: set[str]) -> str:
     body = NO_CONFLICT.sub("", body)  # mục chỉ để nói là không có gì
     lines = []
     for line in body.splitlines():
-        broken = [m for m in LINK.finditer(line) if m[1] not in slugs]
-        rest = CITE.sub("", LINK.sub("", line))
-        if broken and len(broken) == len(LINK.findall(line)) and not re.search(r"\w", rest):
-            continue  # dòng chỉ gồm liên kết hỏng
+        if LINK.search(line) and not re.search(r"\w", CITE.sub("", LINK.sub("", line))):
+            continue  # dòng chỉ gồm liên kết, không có thông tin
         lines.append(LINK.sub(lambda m: m[0] if m[1] in slugs else m[2] or m[1], line))
     kept = []
     for line in reversed(lines):  # bỏ tiêu đề không còn nội dung bên dưới

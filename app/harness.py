@@ -46,10 +46,12 @@ nhóm gạch đầu dòng và mỗi dòng bảng đều cần ít nhất một n
 tính ra số mới.
 - Khi các nguồn mâu thuẫn, nêu cả hai cách nói kèm nguồn trong mục "Điểm chưa thống nhất", không tự chọn. Không có \
 mâu thuẫn thì không viết mục này.
-- Liên kết sang trang khác bằng [[slug|chữ hiển thị]], chỉ với slug có trong <trang_khac>. Đặt liên kết \
-ngay trong câu, không lập mục liên kết riêng.
 - Dùng Markdown, bắt đầu từ cấp ##. Không lặp lại tên trang ở đầu. Quy trình viết thành các bước đánh số; dữ liệu so \
 sánh viết thành bảng."""
+
+LINK_RULE = """
+- Khi một câu lấy từ nguồn nhắc tới chủ đề của trang trong <trang_khac>, đặt liên kết [[slug|chữ hiển thị]] ngay tại đó. \
+Không viết thêm câu hoặc mục chỉ để đặt liên kết."""
 
 
 class _Strict(BaseModel):
@@ -308,10 +310,12 @@ class WikiBuilder:
             chunks = con.execute("""SELECT c.* FROM chunks c JOIN page_sources s ON s.chunk_id=c.id
                                     WHERE s.page_id=%s ORDER BY c.document_id, c.ord""", (page["id"],)).fetchall()
             others = con.execute("SELECT slug, title FROM pages WHERE id<>%s ORDER BY slug", (page["id"],)).fetchall()
-        intro = "<trang_khac>\n" + "\n".join(f"- {o['slug']} | {o['title']}" for o in others) + "\n</trang_khac>"
+        if not self.llm.links:
+            others = []
+        intro = "<trang_khac>\n" + "\n".join(f"- {o['slug']} | {o['title']}" for o in others) + "\n</trang_khac>\n\n" if others else ""
         ask = f"Viết trang “{page['title']}”. Trang này cần trả lời: {page['summary']}"
         groups = self._split(chunks)
-        prompts = [f"{intro}\n\n{_render(group)}\n\n{ask}" + (
+        prompts = [f"{intro}{_render(group)}\n\n{ask}" + (
             f"\nTài liệu dài nên trang được viết làm {len(groups)} phần. Đây là phần {n}; chỉ viết nội dung của các đoạn trên."
             if len(groups) > 1 else "") for n, group in enumerate(groups, 1)]
         return {"prompts": prompts, "sources": {c["id"]: f"{c['heading']}\n{c['text']}" for c in chunks},
@@ -328,7 +332,7 @@ class WikiBuilder:
         return groups
 
     def _draft(self, prompt: str) -> str:
-        return self.llm.structured(WRITE_SYSTEM, prompt, Draft, self.settings.build_effort).body
+        return self.llm.structured(WRITE_SYSTEM + (LINK_RULE if self.llm.links else ""), prompt, Draft, self.settings.build_effort).body
 
     def _check(self, state: PageState) -> dict:
         draft = tidy(state["draft"], state["slugs"])

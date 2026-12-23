@@ -212,3 +212,11 @@ def test_reset_rewrites_everything_but_manual_edits(client, upload, app, llm, tm
     builder.build()
     assert pages(client)["quy-trinh-nang-han-muc"]["status"] == "published"
     assert client.get("/api/pages/han-muc-chuyen-khoan").json()["body"] == "Bản của BA."
+
+
+def test_model_without_links_is_not_shown_other_pages(client, upload, llm, tmp_path):
+    llm.links = False
+    upload(make_docx(tmp_path / "a.docx"))
+    client.work()
+    drafts = [prompt for name, prompt in llm.calls if name == "Draft"]
+    assert drafts and not any("<trang_khac>" in prompt for prompt in drafts)

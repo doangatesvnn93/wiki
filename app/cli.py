@@ -6,6 +6,7 @@
   python -m app.cli check          # chạy lại bộ kiểm tra trên mọi trang, không gọi model
 """
 import argparse
+import atexit
 import hashlib
 import shutil
 import sys
@@ -31,6 +32,7 @@ def main() -> int:
     args = parser.parse_args()
     settings = load_settings()
     db = Database(settings.database_url)
+    atexit.register(db.close)
 
     if args.command == "ingest":
         files = [f for p in args.paths for f in (sorted(p.rglob("*")) if p.is_dir() else [p])

@@ -13,6 +13,7 @@ class FakeLLM:
     """Mỗi mục cấp 1 thành một trang; thân trang chép lại đoạn nguồn kèm trích dẫn."""
 
     max_chars = 200_000
+    links = True
 
     def __init__(self):
         self.calls = []
