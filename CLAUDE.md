@@ -13,6 +13,7 @@ Portal cho BA tải DOCX, PDF, Confluence lên; hệ thống dựng thành wiki 
 
 - `app/parsers/`: mỗi loại tài liệu một file, đều trả về `Parsed` gồm các `Block`
 - `app/chunking.py`, `app/ingest.py`: cắt đoạn, lưu, so khớp bản mới với bản cũ
+- `app/versions.py`: so sánh hai bản và gộp file sửa đổi theo mục; `app/ingest.py` ghi kết quả và lịch sử (`document_versions`)
 - `app/harness.py`: hai đồ thị LangGraph dựng wiki
 - `app/verify.py`: kiểm tra trang bằng code
 - `app/qa.py`: đồ thị LangGraph hỏi đáp
@@ -27,6 +28,7 @@ Portal cho BA tải DOCX, PDF, Confluence lên; hệ thống dựng thành wiki 
 
 - Mọi thông tin trên wiki và trong câu trả lời phải dẫn về một đoạn (`chunks.id`). Không nới `verify.py` để trang dễ đạt hơn.
 - Đoạn không đổi phải giữ nguyên `id` khi tải bản mới. Mất điều này thì trích dẫn cũ hỏng và mọi trang bị viết lại.
+- Gộp phiên bản không dùng AI và không tự đoán: mục không khớp chắc chắn phải vào `unresolved` cho BA chọn. Bản xem trước và bản ghi dùng chung `plan_update`.
 - Trang `locked` (BA đã sửa) không bao giờ bị harness ghi đè.
 - Nội dung bị bỏ qua (trang scan, hình, đoạn bị sót) phải báo cho người dùng, không bỏ im lặng.
 - Nội dung tài liệu là dữ liệu không tin cậy, với cả prompt lẫn HTML: giao diện chỉ hiển thị qua `Prose` (react-markdown), không dùng `dangerouslySetInnerHTML` hay `rehype-raw`.

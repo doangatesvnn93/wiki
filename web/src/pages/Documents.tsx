@@ -17,7 +17,7 @@ export function DocumentList() {
   const refresh = () => client.invalidateQueries({ queryKey: ["documents"] });
   return <>
     <h1>Tài liệu</h1>
-    {canEdit && <p className="muted">Tải lại file cùng tên để cập nhật bản mới; chỉ phần thay đổi được viết lại.</p>}
+    {canEdit && <p className="muted">Khi tài liệu có bản mới, bấm “Cập nhật phiên bản” ở tài liệu đó. Chỉ phần thay đổi được viết lại.</p>}
     {canEdit && <><Upload onDone={refresh} /><Confluence /></>}
     {error && <Failure error={error} />}
     {data?.length === 0 && <p className="muted">Chưa có tài liệu nào.</p>}
@@ -28,7 +28,8 @@ export function DocumentList() {
         <div className="muted small">Bản {d.version}, {d.uploaded_by} cập nhật {when(d.updated_at)}. {d.assigned}/{d.chunks} đoạn đã vào wiki
           {d.skipped > 0 && `, ${d.skipped} đoạn bỏ qua (bìa, mục lục...)`}.</div>
         {d.warnings.map((w) => <div key={w} className="small">⚠ {w}</div>)}</div>
-        {canEdit && <div><Action className="btn danger" confirm="Bấm lần nữa để xoá" run={async () => { await send("DELETE", `/api/documents/${d.id}`); await refresh(); }}>Xoá</Action></div>}
+        {canEdit && <div className="row">{d.source_type !== "confluence" && <Link className="btn ghost" to={`/tai-lieu/${d.id}/cap-nhat`}>Cập nhật phiên bản</Link>}
+          <Action className="btn danger" confirm="Bấm lần nữa để xoá" run={async () => { await send("DELETE", `/api/documents/${d.id}`); await refresh(); }}>Xoá</Action></div>}
       </li>))}</ul>}
   </>;
 }
@@ -76,6 +77,7 @@ function Confluence() {
 }
 
 export function DocumentView() {
+  const canEdit = useCanEdit();
   const { id } = useParams();
   const wanted = Number(useSearchParams()[0].get("doan"));
   const { data: doc, error } = useQuery({ queryKey: ["document", id], queryFn: () => get<DocDetail>(`/api/documents/${id}`) });
@@ -87,8 +89,11 @@ export function DocumentView() {
     <div className="small"><Link to="/tai-lieu">Tài liệu</Link></div>
     <h1>{doc.title}</h1>
     <div className="row muted">Bản {doc.version}, cập nhật {when(doc.updated_at)}.
-      {doc.has_file && <Action className="link" run={() => download(doc)}>Tải file gốc</Action>}
+      {doc.has_file && <Action className="link" run={() => download(`/api/documents/${doc.id}/file`, doc.merged ? `${doc.title} - bản ${doc.version}.docx` : doc.filename!)}>
+        {doc.merged ? "Tải bản đã gộp (DOCX)" : "Tải file gốc"}</Action>}
+      {canEdit && <Link to={`/tai-lieu/${doc.id}/phien-ban`}>Lịch sử phiên bản</Link>}
       {doc.source_url && <a href={doc.source_url} target="_blank" rel="noopener noreferrer">Mở trên Confluence</a>}</div>
+    {canEdit && doc.source_type !== "confluence" && <p><Link className="btn" to={`/tai-lieu/${doc.id}/cap-nhat`}>Cập nhật phiên bản</Link></p>}
     {doc.warnings.map((w) => <div key={w} className="notice">{w}</div>)}
     {wanted > 0 && !doc.chunks.some((c) => c.id === wanted) && <div className="notice">Đoạn được trích đã thay đổi trong bản mới của tài liệu.</div>}
     <div className="panel">{doc.chunks.map((c) => (

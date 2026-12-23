@@ -4,6 +4,7 @@ import { accountUrl, signOut, type Role, type User } from "./api";
 import Ask, { newChat, type Chat } from "./pages/Ask";
 import { DocumentList, DocumentView } from "./pages/Documents";
 import { Gaps, Jobs } from "./pages/Operations";
+import { UpdateDocument, VersionHistory } from "./pages/Versions";
 import { WikiList, WikiView } from "./pages/Wiki";
 
 const ROLES: Record<Role, string> = { viewer: "Người dùng", editor: "BA / Nghiệp vụ", admin: "Quản trị" };
@@ -35,6 +36,8 @@ export default function App({ me }: { me: User }) {
             <Route path="/wiki/:slug" element={<WikiView />} />
             <Route path="/tai-lieu" element={<DocumentList />} />
             <Route path="/tai-lieu/:id" element={<DocumentView />} />
+            {editor && <Route path="/tai-lieu/:id/cap-nhat" element={<UpdateDocument />} />}
+            {editor && <Route path="/tai-lieu/:id/phien-ban" element={<VersionHistory />} />}
             {editor && <Route path="/tien-trinh" element={<Jobs />} />}
             {editor && <Route path="/con-thieu" element={<Gaps />} />}
             <Route path="*" element={<Navigate to="/hoi" replace />} />

@@ -14,7 +14,28 @@ export interface Doc {
   chunks: number; assigned: number; skipped: number; uncovered: number; new: number;
 }
 export interface Chunk { id: number; heading: string; page: number | null; text: string; state: string; skip_reason: string | null }
-export interface DocDetail extends Omit<Doc, "chunks"> { has_file: boolean; chunks: Chunk[] }
+export interface DocDetail extends Omit<Doc, "chunks"> { filename: string | null; merged: boolean; has_file: boolean; chunks: Chunk[] }
+export interface Version {
+  version: number; action: "upload" | "overwrite" | "merge" | "restore"; filename: string | null; merged: boolean; note: string;
+  created_by: string; created_at: string; has_file: boolean; readable: boolean;
+}
+export interface Changes {
+  changes: { status: "added" | "changed" | "removed"; path: string; lines: [" " | "-" | "+" | "…", string][] }[];
+  added: number; changed: number; removed: number; same: number;
+}
+export type MergeAction = "replace" | "append" | "add" | "skip";
+export interface MergeItem {
+  index: number; path: string; action: MergeAction | null; target: number | null; candidates: number[];
+  lines?: string[]; location?: string; fixed?: string;
+}
+export interface Preview extends Changes {
+  mode: "overwrite" | "merge"; suggested: "overwrite" | "merge"; base_version: number; warnings: string[]; identical: boolean;
+  sections: { index: number; path: string }[]; items: MergeItem[]; unresolved: number[];
+}
+export interface UpdateOptions {
+  mode?: "overwrite" | "merge"; base_version?: number; remove?: number[];
+  choices?: Record<number, { action: MergeAction; target: number | null }>;
+}
 export interface Job {
   id: number; kind: "build" | "confluence"; status: "queued" | "running" | "done" | "failed"; log: string;
   created_by: string; created_at: string;
@@ -57,16 +78,20 @@ export const get = <T>(path: string): Promise<T> => request(path).then((r) => r.
 export const send = <T = unknown>(method: string, path: string, json?: unknown): Promise<T> =>
   request(path, { method, body: json === undefined ? undefined : JSON.stringify(json) }).then((r) => r.json());
 
-export function upload(file: File) {
+export interface Saved { added: number; removed: number; updated: boolean; job: number | null }
+function sendFile<T>(path: string, file: File, options?: UpdateOptions): Promise<T> {
   const body = new FormData();
   body.append("file", file);
-  return request("/api/documents", { method: "POST", body }).then((r) => r.json()) as
-    Promise<{ added: number; removed: number; updated: boolean; job: number | null }>;
+  if (options) body.append("options", JSON.stringify(options));
+  return request(path, { method: "POST", body }).then((r) => r.json());
 }
+export const upload = (file: File) => sendFile<Saved>("/api/documents", file);
+export const previewUpdate = (id: number, file: File, options: UpdateOptions) => sendFile<Preview>(`/api/documents/${id}/preview`, file, options);
+export const applyUpdate = (id: number, file: File, options: UpdateOptions) => sendFile<Saved>(`/api/documents/${id}/versions`, file, options);
 
-export async function download(doc: DocDetail) {
-  const url = URL.createObjectURL(await request(`/api/documents/${doc.id}/file`).then((r) => r.blob()));
-  Object.assign(document.createElement("a"), { href: url, download: doc.source_ref }).click();
+export async function download(path: string, name: string) {
+  const url = URL.createObjectURL(await request(path).then((r) => r.blob()));
+  Object.assign(document.createElement("a"), { href: url, download: name }).click();
   setTimeout(() => URL.revokeObjectURL(url), 10_000);
 }
 

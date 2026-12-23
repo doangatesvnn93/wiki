@@ -59,7 +59,8 @@ class Assistant:
                         "source": "chunk", "id": c["id"], "document_id": c["document_id"], "title": c["title"],
                         "heading": c["heading"], "page": c["page"]}))
             for page_id in page_ids:
-                page = con.execute("SELECT slug, title, body FROM pages WHERE id=%s", (page_id,)).fetchone()
+                # Trang có nguồn vừa đổi còn mang nội dung cũ: tạm chỉ dùng đoạn gốc cho tới khi trang được viết lại.
+                page = con.execute("SELECT slug, title, body FROM pages WHERE id=%s AND NOT dirty", (page_id,)).fetchone()
                 if page:
                     body = LINK.sub(lambda m: m[2] or m[1], CITE.sub("", page["body"]))
                     found.append((Source(f"Wiki: {page['title']}", body),

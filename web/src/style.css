@@ -36,6 +36,7 @@ main { padding: 1.75rem clamp(1rem, 4vw, 3rem) 3rem; max-width: 1060px; width: 1
   padding: .45rem .9rem; font-weight: 600; cursor: pointer; }
 .btn.ghost { background: transparent; color: var(--ink); border-color: var(--line); font-weight: 500; }
 .btn.danger { background: transparent; color: var(--bad); border-color: transparent; font-weight: 500; }
+a.btn { display: inline-block; text-decoration: none; }
 .link { background: none; border: 0; padding: 0; color: var(--accent); text-decoration: underline; cursor: pointer; }
 .error { color: var(--bad); }
 .wide { width: 100%; }
@@ -83,6 +84,18 @@ a.cite:hover { background: var(--accent); color: var(--accent-ink); }
 .chunk { padding: .9rem 1.1rem; border-top: 1px solid var(--line); scroll-margin-top: 1rem; }
 .chunk:first-child { border-top: 0; }
 .chunk.hit { background: var(--mark); }
+.choice { display: flex; gap: .6rem; align-items: flex-start; padding: .8rem 1rem; border: 1px solid var(--line); border-radius: 8px; cursor: pointer; }
+.choice:has(input:checked) { border-color: var(--accent); background: var(--accent-soft); }
+.choices { display: grid; grid-template-columns: repeat(auto-fit, minmax(16rem, 1fr)); gap: .7rem; border: 0; padding: 0; margin: 1rem 0; }
+.excerpt { white-space: pre-wrap; overflow-wrap: anywhere; margin: .3rem 0 .6rem; }
+.row > select { max-width: 100%; min-width: 0; }
+.diff { margin: .5rem 0 0; font-size: .92rem; overflow-wrap: anywhere; }
+.diff div { padding: .1rem .6rem .1rem 1.6rem; text-indent: -1rem; }
+.diff .add { background: var(--accent-soft); } .diff .del { background: var(--bad-soft); }
+.diff .gap { color: var(--muted); font-size: .85rem; }
+summary { cursor: pointer; }
+.apply { position: sticky; bottom: 0; background: var(--bg); padding: .8rem 0; border-top: 1px solid var(--line); }
+
 .editor { width: 100%; min-height: 60vh; font-family: ui-monospace, Consolas, monospace; font-size: .92rem; }
 .login { max-width: 340px; margin: 16vh auto 0; padding: 0 1rem; }
 label.check { font-size: .92rem; display: flex; align-items: center; gap: .4rem; }

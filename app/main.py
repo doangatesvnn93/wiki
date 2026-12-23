@@ -3,31 +3,38 @@ import hashlib
 import json
 import os
 import tempfile
-from contextlib import asynccontextmanager
+from contextlib import asynccontextmanager, contextmanager
 from pathlib import Path
 from typing import Literal
 
-from fastapi import Depends, FastAPI, HTTPException, Request, UploadFile
-from fastapi.responses import FileResponse, StreamingResponse
+from fastapi import Depends, FastAPI, Form, HTTPException, Request, Response, UploadFile
+from fastapi.responses import FileResponse, JSONResponse, StreamingResponse
 from fastapi.staticfiles import StaticFiles
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, ValidationError
 
 from .auth import TokenVerifier, current_user, require
 from .config import load_settings
 from .db import Database
-from .ingest import delete_document, parse_file, save_document
+from .ingest import (DocumentMissing, Update, apply_update, delete_document, get_version, parse_file, plan_update,
+                     restore_version, save_document)
 from .jobs import Worker
 from .llm import LLM, create_llm
 from .parsers import ParseError
 from .qa import Assistant
 from .search import Embedder, OllamaEmbedder, Search, index_page
+from .versions import compare, outline, to_docx
 
 WEB = Path(__file__).resolve().parent.parent / "web" / "dist"
+DOCX_TYPE = "application/vnd.openxmlformats-officedocument.wordprocessingml.document"
 
 
 class ConfluenceImport(BaseModel):
     url: str = Field(min_length=1, max_length=2000)
     children: bool = False
+
+
+class Restore(BaseModel):
+    base_version: int  # bản mới nhất mà BA đang nhìn thấy
 
 
 class PageEdit(BaseModel):
@@ -68,6 +75,14 @@ def create_app(llm: LLM | None = None, embedder: Embedder | None = None, start_w
 
     app = FastAPI(title="Wiki nghiệp vụ", lifespan=lifespan, docs_url=None, redoc_url=None, openapi_url=None)
     app.state.db, app.state.worker, app.state.verifier = db, worker, TokenVerifier(settings)
+
+    @app.exception_handler(ParseError)
+    def unreadable(_, exc: ParseError):
+        return JSONResponse({"detail": str(exc)}, 422)
+
+    @app.exception_handler(DocumentMissing)
+    def missing(_, exc: DocumentMissing):
+        return JSONResponse({"detail": "Không tìm thấy."}, 404)
 
     @app.middleware("http")
     async def security_headers(request: Request, call_next):
@@ -112,8 +127,9 @@ def create_app(llm: LLM | None = None, embedder: Embedder | None = None, start_w
                         FROM documents d LEFT JOIN chunks c ON c.document_id=d.id
                         GROUP BY d.id ORDER BY d.updated_at DESC, d.id DESC""")
 
-    @app.post("/api/documents")
-    def upload(file: UploadFile, user=editor):
+    @contextmanager
+    def received(file: UploadFile):
+        """Đọc file tải lên. Cho (tên, loại, nội dung, hàm giữ file lại); không gọi hàm đó thì file bị xoá."""
         filename = Path((file.filename or "").replace("\\", "/")).name
         limit, size, digest = settings.max_upload_mb * 1024 * 1024, 0, hashlib.sha256()
         fd, tmp = tempfile.mkstemp(dir=settings.upload_dir)
@@ -126,19 +142,77 @@ def create_app(llm: LLM | None = None, embedder: Embedder | None = None, start_w
                         raise HTTPException(413, f"File vượt quá {settings.max_upload_mb} MB.")
                     digest.update(block)
                     out.write(block)
-            try:
-                source_type, parsed = parse_file(path, filename)
+            source_type, parsed = parse_file(path, filename)
+
+            def keep() -> str:
                 stored = settings.upload_dir / f"{digest.hexdigest()}.{source_type}"
                 path.replace(stored)
-                result = save_document(db, parsed, source_type=source_type, source_ref=filename,
-                                       file_path=str(stored), user=user["username"])
-            except ParseError as exc:
-                raise HTTPException(422, str(exc))
+                return str(stored)
+            yield filename, source_type, parsed, keep
         finally:
             path.unlink(missing_ok=True)
+
+    def rebuild_if_changed(result: dict, user: dict) -> dict:
         changed = result["added"] or result["removed"]
-        return {**result, "warnings": parsed.warnings,
-                "job": worker.enqueue("build", user["username"]) if changed else None}
+        return {**result, "job": worker.enqueue("build", user["username"]) if changed else None}
+
+    @app.post("/api/documents")
+    def upload(file: UploadFile, user=editor):
+        with received(file) as (filename, source_type, parsed, keep):
+            result = save_document(db, parsed, source_type=source_type, source_ref=filename, store=keep,
+                                   user=user["username"])
+        return {**rebuild_if_changed(result, user), "warnings": parsed.warnings}
+
+    # --- Phiên bản của một tài liệu ---
+
+    def update_options(options: str = Form("{}", max_length=200_000)) -> Update:
+        try:
+            return Update.model_validate_json(options)
+        except ValidationError:
+            raise HTTPException(422, "Lựa chọn cập nhật không hợp lệ.")
+
+    @app.post("/api/documents/{doc_id}/preview")
+    def preview_update(doc_id: int, file: UploadFile, options: Update = Depends(update_options), _=editor):
+        with received(file) as (_name, _type, parsed, _keep):
+            return plan_update(db, doc_id, parsed, options)[1]
+
+    @app.post("/api/documents/{doc_id}/versions")
+    def update_document(doc_id: int, file: UploadFile, options: Update = Depends(update_options), user=editor):
+        with received(file) as (filename, _type, parsed, keep):
+            result = apply_update(db, doc_id, parsed, options, filename=filename, store=keep, user=user["username"])
+        return rebuild_if_changed(result, user)
+
+    @app.get("/api/documents/{doc_id}/versions")
+    def versions(doc_id: int, _=editor):
+        one("SELECT id FROM documents WHERE id=%s", doc_id)
+        return rows("""SELECT version, action, filename, merged, note, created_by, created_at,
+                       merged OR file_path IS NOT NULL AS has_file, blocks IS NOT NULL OR file_path IS NOT NULL AS readable
+                       FROM document_versions WHERE document_id=%s ORDER BY version DESC""", doc_id)
+
+    @app.get("/api/documents/{doc_id}/versions/{version}/changes")
+    def version_changes(doc_id: int, version: int, _=editor):
+        """Từ bản này tới bản đang dùng đã đổi những gì."""
+        old, now = get_version(db, doc_id, version), get_version(db, doc_id)
+        return compare(outline(old["parsed"].blocks), outline(now["parsed"].blocks))
+
+    @app.post("/api/documents/{doc_id}/versions/{version}/restore")
+    def restore(doc_id: int, version: int, data: Restore, user=editor):
+        return rebuild_if_changed(restore_version(db, doc_id, version, data.base_version, user["username"]), user)
+
+    def version_file(doc_id: int, version: int | None, uploaded: bool = False):
+        """File của một bản. Bản gộp được xuất ra DOCX; `uploaded`: lấy file sửa đổi đã tải lên cho bản đó."""
+        v = one("""SELECT v.*, d.title FROM document_versions v JOIN documents d ON d.id=v.document_id
+                   WHERE d.id=%s AND v.version=coalesce(%s, d.version)""", doc_id, version)
+        if v["merged"] and not uploaded:
+            return Response(to_docx(v["title"], get_version(db, doc_id, v["version"])["parsed"].blocks), media_type=DOCX_TYPE,
+                            headers={"Content-Disposition": "attachment"})
+        if not v["file_path"] or not Path(v["file_path"]).exists():
+            raise HTTPException(404, "Bản này không có file gốc.")
+        return FileResponse(v["file_path"], filename=v["filename"])  # luôn tải về, không mở trong trang
+
+    @app.get("/api/documents/{doc_id}/versions/{version}/file")
+    def old_file(doc_id: int, version: int, uploaded: bool = False, _=editor):
+        return version_file(doc_id, version, uploaded)
 
     @app.post("/api/confluence")
     def confluence(data: ConfluenceImport, user=editor):
@@ -149,18 +223,16 @@ def create_app(llm: LLM | None = None, embedder: Embedder | None = None, start_w
 
     @app.get("/api/documents/{doc_id}")
     def document(doc_id: int, _=viewer):
-        doc = one("""SELECT id, title, source_type, source_ref, source_url, version, updated_at, warnings,
-                     file_path IS NOT NULL AS has_file FROM documents WHERE id=%s""", doc_id)
+        doc = one("""SELECT d.id, d.title, d.source_type, d.source_ref, d.source_url, d.version, d.updated_at, d.warnings,
+                     v.filename, v.merged, v.merged OR v.file_path IS NOT NULL AS has_file FROM documents d
+                     JOIN document_versions v ON v.document_id=d.id AND v.version=d.version WHERE d.id=%s""", doc_id)
         doc["chunks"] = rows("""SELECT id, heading, page, text, state, skip_reason FROM chunks
                                 WHERE document_id=%s ORDER BY ord""", doc_id)
         return doc
 
     @app.get("/api/documents/{doc_id}/file")
     def document_file(doc_id: int, _=viewer):
-        doc = one("SELECT source_ref, file_path FROM documents WHERE id=%s", doc_id)
-        if not doc["file_path"] or not Path(doc["file_path"]).exists():
-            raise HTTPException(404, "Tài liệu này không có file gốc.")
-        return FileResponse(doc["file_path"], filename=doc["source_ref"])  # luôn tải về, không mở trong trang
+        return version_file(doc_id, None)
 
     @app.delete("/api/documents/{doc_id}")
     def remove_document(doc_id: int, user=editor):

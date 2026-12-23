@@ -7,7 +7,7 @@ import { Action, chunkPath, citeLink, Failure, place, Prose, Tag, when } from ".
 
 const Tags = ({ page }: { page: WikiPage }) => <>
   {page.status === "review" && <Tag tone="warn">Cần duyệt</Tag>} {page.status === "pending" && <Tag tone="warn">Chưa viết</Tag>}{" "}
-  {page.locked && <Tag>BA đã sửa</Tag>} {page.locked && page.dirty && <Tag tone="warn">Nguồn đã đổi</Tag>}</>;
+  {page.locked && <Tag>BA đã sửa</Tag>} {page.dirty && page.status !== "pending" && <Tag tone="warn">{page.locked ? "Nguồn đã đổi" : "Đang chờ viết lại"}</Tag>}</>;
 
 export function WikiList() {
   const [text, setText] = useState("");
@@ -56,6 +56,8 @@ export function WikiView() {
     <p className="muted">{page.summary}</p>
     {page.issues.length > 0 && <div className="notice"><strong>Trang chưa qua kiểm tra tự động nên chưa hiện cho người dùng.</strong>
       <ul>{page.issues.map((issue) => <li key={issue}>{issue}</li>)}</ul></div>}
+    {page.dirty && page.body && <div className="notice">Tài liệu nguồn vừa đổi nên trang này có thể còn nội dung cũ. Hỏi đáp tạm không dùng trang này
+      {page.locked ? " cho tới khi BA sửa và lưu lại, hoặc bỏ bản sửa." : " cho tới khi trang được viết lại."}</div>}
     {canEdit && !editing && <div className="row">
       <button className="btn ghost" onClick={() => setDraft({ slug, body: page.body })}>Sửa trang</button>
       {page.status === "review" && page.body && <Action run={act("approve")}>Duyệt và xuất bản</Action>}

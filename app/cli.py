@@ -42,8 +42,8 @@ def main() -> int:
             try:
                 source_type, parsed = parse_file(f, f.name)
                 stored = settings.upload_dir / f"{hashlib.sha256(f.read_bytes()).hexdigest()}.{source_type}"
-                shutil.copyfile(f, stored)
-                r = save_document(db, parsed, source_type=source_type, source_ref=f.name, file_path=str(stored), user="cli")
+                r = save_document(db, parsed, source_type=source_type, source_ref=f.name, user="cli",
+                                  store=lambda: str(shutil.copyfile(f, stored)))
                 print(f"{f.name}: thêm {r['added']} đoạn, bỏ {r['removed']} đoạn", *parsed.warnings, sep="\n  ")
             except ParseError as exc:
                 failed = True

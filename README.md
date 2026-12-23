@@ -54,7 +54,9 @@ tài liệu -> đoạn -> phân trang -> viết trang -> kiểm tra -> xuất b�
 4. **Kiểm tra** (`app/verify.py`, không dùng model): trích dẫn phải đúng nguồn, khối nội dung nào cũng có trích dẫn, mọi con số phải có trong đoạn được trích, liên kết phải tồn tại. Model Ollama không được đặt liên kết giữa các trang, vì Qwen 8B hay bịa thêm câu để có chỗ đặt. Kiểm tra này bắt số sai và nguồn sai, nhưng không bắt được câu diễn giải sai ý.
 5. **Xuất bản**: trang đạt thì hiện ngay. Trang không đạt chờ BA duyệt, và chưa được dùng để trả lời.
 
-Tải lại file cùng tên là cập nhật: chỉ trang có đoạn thay đổi mới được viết lại. Trang BA đã sửa tay không bị ghi đè. Build bị ngắt sẽ chạy tiếp từ chỗ dừng.
+Tài liệu có bản mới thì dùng nút “Cập nhật phiên bản”, tên file khác cũng được. Ghi đè dùng khi file mới là tài liệu đầy đủ; gộp dùng khi file mới chỉ có các mục được sửa, mục không nhắc tới giữ nguyên. Cả hai đều cho xem trước phần thêm, sửa, xoá. Gộp do code làm theo tiêu đề mục (`app/versions.py`), không dùng AI; mục không khớp chắc chắn thì BA chọn. Mọi bản được giữ lại để so sánh, tải về và khôi phục. Bản gộp tải về dạng DOCX chỉ có chữ và bảng, không có hình và định dạng riêng.
+
+Tải lại file cùng tên ở trang Tài liệu cũng là ghi đè, trừ khi tài liệu đang là bản đã gộp. Chỉ trang có đoạn thay đổi mới được viết lại. Trang BA đã sửa tay không bị ghi đè. Trong lúc nguồn đã đổi mà trang chưa viết lại, hỏi đáp chỉ dùng đoạn gốc, không dùng trang đó. Build bị ngắt sẽ chạy tiếp từ chỗ dừng.
 
 Luồng dựng wiki (`app/harness.py`) và hỏi đáp (`app/qa.py`) là đồ thị LangGraph; model được gọi qua LangChain (`app/llm.py`).
 
