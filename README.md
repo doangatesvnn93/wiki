@@ -4,7 +4,7 @@ Portal cho BA và nghiệp vụ tải tài liệu lên (DOCX, PDF, Confluence). 
 
 ## Chạy
 
-Cần Docker và [Ollama](https://ollama.com) với model Qwen3 8B (`ollama pull qwen3:8b`).
+Cần Docker và [Ollama](https://ollama.com) với hai model: Qwen3 8B để viết và trả lời, bge-m3 để tìm theo ngữ nghĩa (`ollama pull qwen3:8b && ollama pull bge-m3`).
 
 ```bash
 cp .env.example .env
@@ -81,7 +81,6 @@ Wiki, câu hỏi và tài khoản nằm trong PostgreSQL (volume `db-data`), fil
 
 - PDF scan và chữ trong hình, sơ đồ chưa được đọc; hệ thống báo rõ khi gặp.
 - Hai file khác nhau nhưng trùng tên được coi là hai bản của cùng một tài liệu.
-- Tìm kiếm theo từ khoá (không phân biệt dấu), kết hợp model mở rộng câu hỏi. Tìm theo ngữ nghĩa có sẵn nhưng tắt; bật bằng `EMBEDDING_MODEL`.
 - Trang con nằm trong thư mục (folder) của Confluence Cloud chưa được lấy; hãy dán link từng trang.
 
 ## Kiểm thử
@@ -100,6 +99,8 @@ Xem giao diện với dữ liệu mẫu và LLM giả (Node 22 trở lên):
 docker compose up -d db keycloak
 python -m tests.dev_server
 ```
+
+Đo chất lượng tìm kiếm với model thật: xem hướng dẫn đầu file `tests/eval_search.py`.
 
 Test dùng LLM giả và máy chủ giả. Test PDF cần font DejaVu (`fonts-dejavu-core`).
 

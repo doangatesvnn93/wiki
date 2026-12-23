@@ -16,7 +16,7 @@ Portal cho BA tải DOCX, PDF, Confluence lên; hệ thống dựng thành wiki 
 - `app/harness.py`: hai đồ thị LangGraph dựng wiki
 - `app/verify.py`: kiểm tra trang bằng code
 - `app/qa.py`: đồ thị LangGraph hỏi đáp
-- `app/search.py`: tìm từ khoá trong PostgreSQL; tìm theo ngữ nghĩa bằng pgvector, mặc định tắt
+- `app/search.py`: tìm từ khoá trong PostgreSQL và ngữ nghĩa bằng pgvector (`EMBEDDING_MODEL`, để trống là tắt), rồi gộp thứ hạng. Sửa phần này thì đo lại bằng `tests/eval_search.py`
 - `app/llm.py`: nơi duy nhất gọi model (qua LangChain), Ollama hoặc Claude theo `LLM_PROVIDER`. Test thay bằng `tests/fakes.py`
 - `app/auth.py`: kiểm tra token Keycloak và vai trò
 - `app/db.py`, `app/migrations/`: đổi schema bằng cách thêm file SQL mới, không sửa file đã chạy
