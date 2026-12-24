@@ -1,4 +1,4 @@
-"""Hỏi đáp: mở rộng câu hỏi -> tìm trên wiki và tài liệu gốc -> trả lời kèm trích dẫn."""
+"""Hỏi đáp: viết lại câu hỏi khi cần -> tìm trên wiki và tài liệu gốc -> trả lời kèm trích dẫn."""
 import json
 from collections.abc import Iterator
 from typing import TypedDict
@@ -81,7 +81,12 @@ class Assistant:
                                   ORDER BY id DESC LIMIT %s""", (conversation, user_id, HISTORY_TURNS)).fetchall()
         return [(r["question"], r["answer"]) for r in reversed(rows)]
 
-    # --- Đồ thị: expand -> retrieve -> answer | no_source ---
+    # --- Đồ thị: (expand ->) retrieve -> answer | expand | no_source ---
+
+    def _needs_expand(self, state: AskState) -> bool:
+        """Viết lại câu hỏi tốn một lượt gọi model. Câu đầu của hội thoại không cần khi đã tìm được theo ngữ nghĩa;
+        câu hỏi tiếp ("còn gói kia thì sao") thì cần để biết đang nói tới gì."""
+        return bool(state["history"]) or not self.search.embedder or self.settings.expand_questions == "always"
 
     def _graph(self):
         g = StateGraph(AskState)
@@ -89,12 +94,16 @@ class Assistant:
         g.add_node("retrieve", node("retrieve", self._retrieve))
         g.add_node("answer", node("answer", self._answer))
         g.add_node("no_source", node("no_source", self._no_source))
-        g.add_edge(START, "expand")
+        g.add_conditional_edges(START, lambda s: "expand" if self._needs_expand(s) else "retrieve", ["expand", "retrieve"])
         g.add_edge("expand", "retrieve")
-        g.add_conditional_edges("retrieve", lambda s: "answer" if s["sources"] else "no_source", ["answer", "no_source"])
+        g.add_conditional_edges("retrieve", self._after_retrieve, ["answer", "expand", "no_source"])
         g.add_edge("answer", END)
         g.add_edge("no_source", END)
         return g.compile()
+
+    @staticmethod
+    def _after_retrieve(state: AskState) -> str:
+        return "answer" if state["sources"] else "no_source" if "queries" in state else "expand"
 
     def _expand(self, state: AskState) -> dict:
         question, history = state["question"], state["history"]
@@ -103,7 +112,7 @@ class Assistant:
         return {"queries": [question, *self.llm.structured(EXPAND_SYSTEM, prompt, Queries, "low").queries[:4]]}
 
     def _retrieve(self, state: AskState) -> dict:
-        sources, refs = self.retrieve(state["queries"])
+        sources, refs = self.retrieve(state.get("queries") or [state["question"]])
         return {"sources": sources, "refs": refs}
 
     def _no_source(self, state: AskState) -> dict:

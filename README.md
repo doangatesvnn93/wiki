@@ -92,7 +92,7 @@ File có nội dung tài liệu và câu hỏi, nằm trong `logs/` trên máy c
 
 ## Dữ liệu đi đâu
 
-Wiki, câu hỏi và tài khoản nằm trong PostgreSQL (volume `db-data`), file gốc trong volume `wiki-files`. Với Ollama, nội dung không ra khỏi máy. Với Claude, nội dung tài liệu và câu hỏi được gửi tới Claude API khi dựng wiki và trả lời. Model mặc định `claude-opus-5-6` yêu cầu Anthropic lưu dữ liệu 30 ngày; tổ chức cần zero data retention đặt `CLAUDE_MODEL=claude-opus-5-5`. LangSmith tắt theo mặc định; đặt `LANGSMITH_TRACING=true` sẽ gửi cả nội dung tài liệu tới LangSmith. Hãy xác nhận với bộ phận bảo mật trước khi tải tài liệu nội bộ lên.
+Wiki, câu hỏi và tài khoản nằm trong PostgreSQL (volume `db-data`), file gốc trong volume `wiki-files`. Với Ollama, nội dung không ra khỏi máy. Với Claude, nội dung tài liệu và câu hỏi được gửi tới Claude API khi dựng wiki và trả lời. Model mặc định `claude-opus-5-6` yêu cầu Anthropic lưu dữ liệu 30 ngày; tổ chức cần zero data retention đặt `CLAUDE_MODEL=claude-opus-5-5`. App luôn chặn LangSmith, kể cả khi biến môi trường bật nó. Hãy xác nhận với bộ phận bảo mật trước khi tải tài liệu nội bộ lên.
 
 ## Giới hạn hiện tại
 

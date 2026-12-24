@@ -1,6 +1,7 @@
 import json
 
 import httpx
+import pytest
 from cryptography.hazmat.primitives.asymmetric import rsa
 from fastapi.testclient import TestClient
 
@@ -228,3 +229,25 @@ def test_strong_match_beats_weak_matches_in_both_lists():
     keywords = [(i, 0.15) for i in (10, 11, 12)]
     assert fuse([(1.0, keywords), (1.0, meaning)], 3)[0] == 1
     assert fuse([(1.0, [(7, 0.9)]), (1.0, [(8, 1.0), (9, 1.0), (7, 1.0)])], 3)[0] == 7  # khớp trọn mã
+
+
+@pytest.mark.parametrize("setting, first", [("followup", 0), ("always", 1)])
+def test_first_question_is_searched_as_is(make_app, llm, tmp_path, monkeypatch, setting, first):
+    monkeypatch.setenv("EXPAND_QUESTIONS", setting)
+    embedder = FakeEmbedder()
+    app = make_app(embedder=embedder)
+
+    def rewrites():
+        return sum(name == "Queries" for name, _ in llm.calls)
+
+    with TestClient(app, headers=auth()) as c:
+        with open(make_docx(tmp_path / "a.docx"), "rb") as f:
+            c.post("/api/documents", files={"file": ("a.docx", f)})
+        while app.state.worker.run_next():
+            pass
+        assert ask(c, "hạn mức chuyển khoản")[-1]["answered"] and rewrites() == first
+        ask(c, "còn gói nâng cao thì sao")  # câu tiếp phải viết lại theo hội thoại
+        assert rewrites() == first + 1
+        embedder.query = lambda _: 1 / 0
+        ask(c, "xyzzy", "cuoc-hoi-2")  # không tìm thấy gì thì viết lại rồi tìm thêm một lần, không lặp mãi
+        assert rewrites() == first + 2

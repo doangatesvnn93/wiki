@@ -111,6 +111,7 @@ def test_ollama_structured(qwen):
     assert qwen.qwen.structured("s", "p", Draft, "medium").body == "xin chào"
     body = qwen.requests[0][1]
     assert qwen.path == "/api/chat" and body["think"] is False and body["options"]["num_ctx"] == 8192
+    assert body["keep_alive"] == 1800  # nạp lại model mất nhiều giây
     assert body["format"]["properties"]["body"]["type"] == "string"
 
 

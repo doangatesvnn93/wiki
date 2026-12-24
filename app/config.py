@@ -14,7 +14,9 @@ class Settings:
     ollama_base_url: str
     ollama_model: str
     ollama_num_ctx: int
+    ollama_keep_alive: int  # số giây giữ model trong RAM sau lần dùng cuối
     claude_model: str
+    expand_questions: str  # "followup": chỉ viết lại câu hỏi tiếp trong hội thoại; "always": mọi câu
     build_effort: str
     answer_effort: str
     write_workers: int
@@ -63,7 +65,9 @@ def load_settings() -> Settings:
         ollama_base_url=env("OLLAMA_BASE_URL", "http://localhost:11434"),
         ollama_model=env("OLLAMA_MODEL", "qwen3:8b"),
         ollama_num_ctx=int(env("OLLAMA_NUM_CTX", "16384")),
+        ollama_keep_alive=int(env("OLLAMA_KEEP_MINUTES", "30")) * 60,
         claude_model=env("CLAUDE_MODEL", "claude-opus-5-6"),
+        expand_questions=env("EXPAND_QUESTIONS", "followup").lower(),
         build_effort=env("BUILD_EFFORT", "medium"),
         answer_effort=env("ANSWER_EFFORT", "medium"),
         # Ollama trên một máy xử lý lần lượt; chạy song song chỉ làm mỗi trang chậm đi.

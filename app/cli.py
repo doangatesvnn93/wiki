@@ -52,7 +52,7 @@ def main() -> int:
 
     if args.command in ("build", "rebuild"):
         try:
-            embedder = OllamaEmbedder(settings.embedding_model, settings.ollama_base_url) if settings.embedding_model else None
+            embedder = OllamaEmbedder(settings.embedding_model, settings.ollama_base_url, settings.ollama_keep_alive) if settings.embedding_model else None
             builder = WikiBuilder(db, create_llm(settings), Search(db, embedder), settings)
             if args.command == "rebuild":
                 print(f"Bỏ {builder.reset()} trang cũ để viết lại.")

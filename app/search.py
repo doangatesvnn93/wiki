@@ -26,10 +26,10 @@ class Embedder(Protocol):
 
 
 class OllamaEmbedder:
-    def __init__(self, model: str, base_url: str):
+    def __init__(self, model: str, base_url: str, keep_alive: int = 1800):
         from langchain_ollama import OllamaEmbeddings
         self.name = model
-        self._client = OllamaEmbeddings(model=model, base_url=base_url, client_kwargs={"timeout": 120})
+        self._client = OllamaEmbeddings(model=model, base_url=base_url, keep_alive=keep_alive, client_kwargs={"timeout": 120})
 
     def documents(self, texts):
         with span("embed", self.name, {"count": len(texts), "first": texts[0] if texts else ""}):

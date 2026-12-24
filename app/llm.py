@@ -146,15 +146,15 @@ class OllamaLLM:
     links = False  # Qwen 8B bịa thêm câu không có trong nguồn để có chỗ đặt liên kết, và verify.py không bắt được
     max_chunks = 6
 
-    def __init__(self, model: str, base_url: str, num_ctx: int):
-        self.model, self.base_url, self.num_ctx = model, base_url, num_ctx
+    def __init__(self, model: str, base_url: str, num_ctx: int, keep_alive: int = 1800):
+        self.model, self.base_url, self.num_ctx, self.keep_alive = model, base_url, num_ctx, keep_alive
         # Ollama tự cắt bỏ phần đầu của prompt dài quá num_ctx mà không báo lỗi, nên phải chặn từ trước.
         # Tiếng Việt tốn khoảng 1 token cho 2 ký tự; một nửa cửa sổ dành cho chỉ dẫn, danh sách trang và câu trả lời.
         self.max_chars = num_ctx
 
     def _chat(self) -> ChatOllama:
         return ChatOllama(model=self.model, base_url=self.base_url, num_ctx=self.num_ctx, num_predict=self.num_ctx // 3,
-                          temperature=0.1, reasoning=False, client_kwargs={"timeout": 900},
+                          temperature=0.1, reasoning=False, keep_alive=self.keep_alive, client_kwargs={"timeout": 900},
                           callbacks=[LLMRecorder(self.model, num_ctx=self.num_ctx, num_predict=self.num_ctx // 3, temperature=0.1)])
 
     def _readable(self, exc: Exception) -> LLMError:
@@ -234,4 +234,4 @@ def closest_passage(claim: str, text: str) -> str:
 def create_llm(settings: Settings) -> LLM:
     if settings.llm_provider == "claude":
         return ClaudeLLM(settings.claude_model)
-    return OllamaLLM(settings.ollama_model, settings.ollama_base_url, settings.ollama_num_ctx)
+    return OllamaLLM(settings.ollama_model, settings.ollama_base_url, settings.ollama_num_ctx, settings.ollama_keep_alive)
