@@ -50,7 +50,18 @@ def test_llm_prompt_answer_and_cost(qwen, tmp_path, capfd):  # noqa: F811
     for part in ("--- system\nchỉ dẫn hệ thống", "--- human\ncâu hỏi", '{"body": "xin chào"}', "token vào 812, ra 45", "nạp model 1.50s",
                  "sinh chữ 2.00s", "nội dung nguồn", "LLM 2 lần", '"num_ctx": 8192'):
         assert part in text, part
-    assert "chỉ dẫn hệ thống" not in capfd.readouterr().err  # terminal chỉ có tóm tắt
+    shown = capfd.readouterr().err
+    assert all(p in shown for p in ("| chỉ dẫn hệ thống", "| nội dung nguồn", '| {"body": "xin chào"}', '"num_ctx": 8192'))
+    qwen.replies = [ndjson("\x1b[2J", "xong")]
+    with Tracer(tmp_path).record("ask", "thử", "an"):
+        list(qwen.qwen.answer("s", [], [], "?", "low"))
+    shown = capfd.readouterr().err
+    assert "xong" in shown and "\x1b" not in shown  # tài liệu không điều khiển được terminal
+    qwen.replies = [ndjson("bí mật")]
+    with Tracer(tmp_path, show_prompts=False).record("ask", "thử", "an"):
+        list(qwen.qwen.answer("chỉ dẫn hệ thống", [], [], "?", "low"))
+    shown = capfd.readouterr().err
+    assert "LLM qwen3:8b" in shown and "chỉ dẫn" not in shown and "bí mật" not in shown
 
 
 def test_abandoned_and_failed_runs_are_closed(tmp_path):

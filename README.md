@@ -82,13 +82,13 @@ Token này quyết định trang nào lấy được, và nội dung lấy về 
 Mỗi câu hỏi, việc nền và lệnh ghi dữ liệu được ghi từng bước: API, node LangGraph, tìm kiếm, SQL, embedding, LLM.
 
 ```bash
-docker compose logs -f wiki      # tóm tắt: mỗi bước một dòng, kèm thời gian và số token
-ls logs/$(date +%F)              # mỗi lượt chạy một file, có đủ prompt, câu trả lời thô, SQL và tham số
+docker compose logs -f wiki      # từng bước, thời gian, số token, prompt và câu trả lời của model
+ls logs/$(date +%F)              # mỗi lượt chạy một file, có thêm SQL đầy đủ, tham số và kết quả từng bước
 ```
 
 Tên file có dạng `giờ-loại-mã.log`; loại là `ask` (hỏi đáp), `job` (dựng wiki, đọc yêu cầu thay đổi) hoặc `api`. Cuối file có bảng tóm tắt thời gian từng bước. Thời gian của LLM được tách thành nạp model, đọc prompt và sinh chữ. Kết quả SQL chỉ ghi 5 dòng đầu.
 
-File có nội dung tài liệu và câu hỏi, nằm trong `logs/` trên máy chạy portal và không gửi đi đâu; LangSmith bị tắt trong code. Tự xoá sau 7 ngày (`TRACE_DAYS`), tắt bằng `TRACE=off`. Xoá tài liệu không xoá nội dung đã nằm trong nhật ký.
+File có nội dung tài liệu và câu hỏi, nằm trong `logs/` trên máy chạy portal và không gửi đi đâu; LangSmith bị tắt trong code. Tự xoá sau 7 ngày (`TRACE_DAYS`), tắt bằng `TRACE=off`. Log container cũng có prompt và câu trả lời, giữ tối đa 30 MB; đặt `TRACE_PROMPTS=off` để chỉ in tóm tắt. Xoá tài liệu không xoá nội dung đã nằm trong nhật ký.
 
 ## Dữ liệu đi đâu
 

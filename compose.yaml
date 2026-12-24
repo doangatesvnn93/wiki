@@ -47,6 +47,8 @@ services:
       TZ: ${TIMEZONE:-Asia/Ho_Chi_Minh}
       OLLAMA_BASE_URL: ${OLLAMA_BASE_URL:-http://host.docker.internal:11434}
     extra_hosts: ["host.docker.internal:host-gateway"]
+    # Log có prompt, tức là có nội dung tài liệu: giới hạn dung lượng để bản cũ tự bị xoá.
+    logging: { driver: json-file, options: { max-size: 10m, max-file: "3" } }
     volumes: ["wiki-files:/data", "./logs:/logs"]
     ports: ["127.0.0.1:${WIKI_PORT:-8000}:8000"]
     depends_on: { db: { condition: service_healthy } }

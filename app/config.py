@@ -22,6 +22,7 @@ class Settings:
     write_workers: int
     trace_dir: Path | None  # None: tắt nhật ký chạy
     trace_days: int
+    trace_prompts: bool  # in cả prompt và câu trả lời ra terminal; file thì luôn có
     timezone: str  # để biết đã tới ngày hiệu lực hay chưa
     embedding_model: str  # rỗng: tắt tìm theo ngữ nghĩa
     # Keycloak
@@ -74,6 +75,7 @@ def load_settings() -> Settings:
         write_workers=int(env("WRITE_WORKERS", "1" if provider == "ollama" else "4")),
         trace_dir=Path(env("TRACE_DIR", "logs")) if env("TRACE", "on").lower() not in ("off", "0", "false", "no") else None,
         trace_days=int(env("TRACE_DAYS", "7")),
+        trace_prompts=env("TRACE_PROMPTS", "on").lower() not in ("off", "0", "false", "no"),
         timezone=env("TIMEZONE", "Asia/Ho_Chi_Minh"),
         embedding_model=env("EMBEDDING_MODEL"),
         keycloak_url=keycloak_url,

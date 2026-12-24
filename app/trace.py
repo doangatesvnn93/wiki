@@ -98,13 +98,14 @@ def _text(value: Any) -> str:
 class Trace:
     """Một lượt chạy. Chưa biết người gọi (`username` None) thì giữ lại, và bỏ nếu không xác thực được."""
 
-    def __init__(self, folder: Path, kind: str, name: str, username: str | None):
+    def __init__(self, folder: Path, kind: str, name: str, username: str | None, show_prompts: bool = True):
+        self.show_prompts = show_prompts
         self.kind, self.name, self.username = kind, name, username
         self.key, self.began, self.count = uuid4().hex[:6], time.monotonic(), 0
         self.file = folder / f"{datetime.now():%Y-%m-%d}" / f"{datetime.now():%H%M%S}-{kind}-{self.key}.log"
         self.open: dict[int, Span] = {}
         self.done: list[Span] = []
-        self.held: list[tuple[str, str]] = []  # (dòng ra terminal, phần ra file)
+        self.held: list[tuple[str, str]] = []  # (phần ra terminal, phần ra file)
         self.lock, self.broken = threading.Lock(), False
 
     def start(self, kind: str, name: str, parent: Span | None) -> Span:
@@ -122,7 +123,9 @@ class Trace:
             held, self.held = self.held, []
             for text, _ in held:
                 if text:
-                    print(f"[{self.key}] {text}", file=sys.stderr, flush=True)
+                    # Chữ trong tài liệu không được điều khiển terminal (đổi màu, xoá màn hình, ghi đè dòng).
+                    clean = "".join(c if c in "\n\t" or c.isprintable() else " " for c in text)
+                    print("\n".join(f"[{self.key}] {row}" for row in clean.split("\n")), file=sys.stderr, flush=True)
             if self.broken:
                 return
             try:
@@ -140,8 +143,13 @@ class Trace:
     def asked(self, made: Span) -> None:
         """Ghi prompt ngay khi gửi, để xem được trong lúc model còn đang chạy."""
         messages = "".join(f"--- {m['role']}\n{m['content']}\n" for m in made.input["messages"])
-        self.write(f"{self._indent(made)}LLM {made.name} đang chạy…",
-                   f"{self._title(made)}--- tham số\n{json.dumps(made.input['params'], ensure_ascii=False)}\n{messages}")
+        params = json.dumps(made.input["params"], ensure_ascii=False)
+        self.write(f"{self._indent(made)}LLM {made.name} đang chạy…" + self._quoted(f"--- tham số {params}\n{messages}"),
+                   f"{self._title(made)}--- tham số\n{params}\n{messages}")
+
+    def _quoted(self, text: str) -> str:
+        """Prompt và câu trả lời in kèm ra terminal, thụt vào để phân biệt với các dòng tóm tắt."""
+        return "".join(f"\n    | {row}" for row in text.rstrip().split("\n")) if self.show_prompts else ""
 
     def _indent(self, made: Span) -> str:
         return f"+{time.monotonic() - self.began:7.2f}s {'  ' * made.depth}"
@@ -153,7 +161,9 @@ class Trace:
         cost = _cost(made)
         line = f"{self._indent(made)}{KINDS[made.kind]} {made.name}  {cost}" + (f"  LỖI {made.error}" if made.error else "")
         if made.kind == "llm":
-            detail = f"\n===== #{made.id} LLM {made.name} trả lời xong: {cost}\n{_text((made.output or {}).get('text', ''))}\n"
+            answer = _text((made.output or {}).get("text", ""))
+            line += self._quoted(f"--- trả lời\n{answer}") if answer else ""
+            detail = f"\n===== #{made.id} LLM {made.name} trả lời xong: {cost}\n{answer}\n"
         elif made.parent is None:
             detail = ""
         else:
@@ -197,8 +207,8 @@ def _cost(made: Span) -> str:
 
 
 class Tracer:
-    def __init__(self, folder: Path | None, days: int = 7):
-        self.folder, self.days = folder, days
+    def __init__(self, folder: Path | None, days: int = 7, show_prompts: bool = True):
+        self.folder, self.days, self.show_prompts = folder, days, show_prompts
 
     def _clean(self) -> None:
         limit = time.time() - self.days * 86400
@@ -216,7 +226,7 @@ class Tracer:
             yield
             return
         self._clean()
-        trace = Trace(self.folder, kind, name, username)
+        trace = Trace(self.folder, kind, name, username, self.show_prompts)
         root = trace.start(kind, " ".join(name.split())[:200], None)
         trace.write(f"{KINDS[kind]} {root.name}", f"{KINDS[kind]}: {name}\nLúc {datetime.now():%d/%m/%Y %H:%M:%S}\n")
         token = _current.set(root)

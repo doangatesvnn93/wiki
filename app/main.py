@@ -64,7 +64,7 @@ def create_app(llm: LLM | None = None, embedder: Embedder | None = None, start_w
     if embedder is None and settings.embedding_model:
         embedder = OllamaEmbedder(settings.embedding_model, settings.ollama_base_url, settings.ollama_keep_alive)
     search = Search(db, embedder)
-    tracer = Tracer(settings.trace_dir, settings.trace_days)
+    tracer = Tracer(settings.trace_dir, settings.trace_days, settings.trace_prompts)
     worker = Worker(db, llm, search, settings, confluence_transport, tracer)
     assistant = Assistant(db, llm, search, settings)
 
