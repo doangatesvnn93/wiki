@@ -47,6 +47,15 @@ def test_invented_words_and_line_numbers_are_dropped():
     assert unused == ["Bước 3 cũng đổi thành 5 ngày."]          # thay đổi bị sót phải hiện ra cho BA
 
 
+def test_effective_date_is_not_a_change():
+    blocks = doc("# Mở thẻ", "Áp dụng từ 01/03/2027.", "Đổi ngày chốt phí, áp dụng từ 05/01/2026 sửa thành áp dụng từ 01/03/2027.")
+    model = Model({"new": [2], "new_part": "01/03/2027"}, {"new": [2]}, {"current": [1], "new": [2]},
+                  {"current": [3], "new": [3], "current_part": "05/01/2026", "new_part": "01/03/2027"})
+    changes, unused = extract(model, blocks, "low")
+    assert [(c["current"], c["text"]) for c in changes] == [("05/01/2026", "01/03/2027")]
+    assert unused == ["Áp dụng từ 01/03/2027."]  # vẫn báo cho BA
+
+
 def test_table_cells_keep_their_column_and_long_files_are_split():
     table = [Block("table", rows=[["Bước", "Hiện trạng", "Sửa thành"], ["2", "Nhập OTP", "Quét mặt"]])]
     model = Model({"current": [5], "new": [6]})

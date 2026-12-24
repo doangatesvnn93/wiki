@@ -24,6 +24,7 @@ LABEL = re.compile(r"^(?:-\s*)?(?:hiện trạng|hiện tại|đang như này|as
 STEP = re.compile(r"^(?P<bullet>-\s+)?(?P<step>(?:bước|step)\s*\d+(?:\.\d+)*\s*[:.)–-]?\s*|\d{1,2}(?:\.\d{1,2})*[.)]\s+)?", re.I)
 STEP_NUMBER = re.compile(r"(?:bước|step)\s*(\d+(?:\.\d+)*)", re.I)
 EFFECTIVE = re.compile(r"(?:hiệu lực|áp dụng|triển khai|go[- ]?live)[^\n]{0,40}?\b(\d{1,2})[/.-](\d{1,2})[/.-](\d{4})", re.I)
+DATE = re.compile(r"\b\d{1,2}[/.-]\d{1,2}[/.-]\d{4}\b")
 # Hai cách viết phải cùng xuất hiện thì mới gợi ý đây là yêu cầu thay đổi.
 NOW = re.compile(r"hiện trạng|hiện tại|as[- ]?is|đang (?:là|như)", re.I)
 THEN = re.compile(r"(?:sửa|đổi|chuyển|điều chỉnh)[^\n]{0,20} thành|thay bằng|to[- ]?be|mong muốn|đề xuất|sau thay đổi", re.I)
@@ -158,6 +159,12 @@ def _take(numbers: list[int], part: str, lines: dict[int, Line]) -> str:
     return "\n".join(filter(None, (LABEL.sub("", l).strip() for l in text.split("\n"))))
 
 
+def _only_effective_date(old: str, new: str, source: str) -> bool:
+    """Model lấy nhầm ngày hiệu lực của cả yêu cầu ("Áp dụng từ 01/03/2027") làm nội dung mới. Sửa ngày cũ thành ngày mới thì không tính."""
+    rest = DATE.sub("", EFFECTIVE.sub("", new))
+    return bool(EFFECTIVE.search(source) and DATE.search(new) and not DATE.search(old) and not re.search(r"\w", rest))
+
+
 def extract(llm: LLM, blocks: list[Block], effort: str) -> tuple[list[dict], list[str]]:
     """(các thay đổi, các dòng không nằm trong thay đổi nào)."""
     lines = read_lines(blocks)
@@ -176,6 +183,8 @@ def extract(llm: LLM, blocks: list[Block], effort: str) -> tuple[list[dict], lis
             new_text = "" if found.kind == "remove" else _take(new, found.new_part, by_number)
             if found.kind != "remove" and not new_text or any(c["current"] == old_text and c["text"] == new_text for c in changes):
                 continue
+            if _only_effective_date(old_text, new_text, " ".join(by_number[i].text for i in new)):
+                continue  # dòng này vẫn hiện ở phần chưa dùng
             used |= set(current) | set(new)
             changes.append({"id": len(changes) + 1, "step": " ".join(found.step.split())[:200], "kind": found.kind,
                             "current": old_text, "text": new_text, "context": by_number[(new or current)[0]].section,
