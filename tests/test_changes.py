@@ -50,6 +50,7 @@ def test_invented_words_and_line_numbers_are_dropped():
 def test_effective_date_is_not_a_change():
     blocks = doc("# Mở thẻ", "Áp dụng từ 01/03/2027.", "Đổi ngày chốt phí, áp dụng từ 05/01/2026 sửa thành áp dụng từ 01/03/2027.")
     model = Model({"new": [2], "new_part": "01/03/2027"}, {"new": [2]}, {"current": [1], "new": [2]},
+                  {"current": [2], "new": [2], "current_part": "01/03/2027", "new_part": "01/03/2027"},  # Qwen thật trả về như vậy
                   {"current": [3], "new": [3], "current_part": "05/01/2026", "new_part": "01/03/2027"})
     changes, unused = extract(model, blocks, "low")
     assert [(c["current"], c["text"]) for c in changes] == [("05/01/2026", "01/03/2027")]

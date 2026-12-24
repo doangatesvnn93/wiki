@@ -160,9 +160,10 @@ def _take(numbers: list[int], part: str, lines: dict[int, Line]) -> str:
 
 
 def _only_effective_date(old: str, new: str, source: str) -> bool:
-    """Model lấy nhầm ngày hiệu lực của cả yêu cầu ("Áp dụng từ 01/03/2027") làm nội dung mới. Sửa ngày cũ thành ngày mới thì không tính."""
+    """Model lấy nhầm ngày hiệu lực của cả yêu cầu ("Áp dụng từ 01/03/2027") làm nội dung mới. Có một ngày cũ khác
+    ngày mới thì đó là thay đổi thật."""
     rest = DATE.sub("", EFFECTIVE.sub("", new))
-    return bool(EFFECTIVE.search(source) and DATE.search(new) and not DATE.search(old) and not re.search(r"\w", rest))
+    return bool(EFFECTIVE.search(source) and DATE.search(new) and set(DATE.findall(old)) <= set(DATE.findall(new)) and not re.search(r"\w", rest))
 
 
 def extract(llm: LLM, blocks: list[Block], effort: str) -> tuple[list[dict], list[str]]:
