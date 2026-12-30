@@ -1,7 +1,8 @@
 """Lấy trang Confluence (Cloud hoặc Server/Data Center) và đổi storage format sang Block."""
 import re
+from collections.abc import Callable
 from dataclasses import dataclass
-from urllib.parse import parse_qs, unquote_plus, urljoin, urlparse
+from urllib.parse import parse_qs, quote, unquote_plus, urljoin, urlparse
 
 import httpx
 from bs4 import BeautifulSoup, NavigableString, Tag
@@ -16,6 +17,7 @@ class ConfluencePage:
     title: str
     url: str
     storage: str
+    space: str = ""  # Cloud: id của không gian; Server: mã không gian
 
 
 class ConfluenceClient:
@@ -33,6 +35,7 @@ class ConfluenceClient:
         else:
             headers["Authorization"] = f"Bearer {settings.confluence_token}"
         self.http = httpx.Client(auth=auth, headers=headers, timeout=30, transport=transport)
+        self._links: dict[tuple[str, str], str | None] = {}
 
     def _get(self, path: str, **params) -> dict:
         url = path if path.startswith("http") else self.base + path
@@ -73,10 +76,34 @@ class ConfluenceClient:
         if self.cloud:
             data = self._get(f"/api/v2/pages/{page_id}", **{"body-format": "storage"})
         else:
-            data = self._get(f"/rest/api/content/{page_id}", expand="body.storage")
+            data = self._get(f"/rest/api/content/{page_id}", expand="body.storage,space")
         return ConfluencePage(str(data["id"]), data["title"],
                               self.base + data.get("_links", {}).get("webui", ""),
-                              data["body"]["storage"]["value"])
+                              data["body"]["storage"]["value"],
+                              str(data.get("spaceId") or data.get("space", {}).get("key") or ""))
+
+    def find_page(self, title: str, space_key: str, page: ConfluencePage) -> str | None:
+        """Địa chỉ của trang được nhắc tới trong `page`. Confluence chỉ lưu tên trang và mã không gian trong link."""
+        key = (space_key or page.space, title)
+        if key not in self._links:
+            try:
+                self._links[key] = self._find_page(title, space_key, page.space)
+            except (ParseError, KeyError, ValueError):  # không tra được link thì vẫn phải lấy được trang
+                self._links[key] = None
+        return self._links[key]
+
+    def _find_page(self, title: str, space_key: str, space: str) -> str | None:
+        if self.cloud:
+            if space_key:
+                space = next((str(s["id"]) for s in self._get("/api/v2/spaces", keys=space_key)["results"]), "")
+            found = self._get("/api/v2/pages", **{"space-id": space, "title": title})["results"] if space else []
+        else:
+            found = self._get("/rest/api/content", spaceKey=space_key or space, title=title)["results"]
+        if not found:
+            return None
+        path = found[0]["_links"]["webui"]
+        short = re.match(r"/spaces/[^/]+/pages/\d+", path)  # phần tên trang phía sau id không cần thiết
+        return self.base + (short[0] if short else path)
 
     def children(self, page_id: str) -> list[str]:
         path = f"/api/v2/pages/{page_id}/children" if self.cloud else f"/rest/api/content/{page_id}/child/page"
@@ -104,8 +131,77 @@ class ConfluenceClient:
                 queue += self.children(current)
 
 
-def parse_storage(page: ConfluencePage) -> Parsed:
+def _date(value: str) -> str:
+    match = re.match(r"(\d{4})-(\d{2})-(\d{2})", value)
+    return f"{match[3]}/{match[2]}/{match[1]}" if match else value
+
+
+def _link(text: str, url: str | None) -> str:
+    """Link markdown; giao diện hiển thị thành link bấm được. Chỉ nhận http(s) vì nội dung trang không đáng tin."""
+    text = " ".join(text.split())
+    if not url or not re.match(r"https?://", url, re.I):
+        return text
+    url = quote(url, safe=":/?#@!$&'*+,;=%~-._")
+    return f"[{text.translate(str.maketrans('[]', '()'))}]({url})" if text and text != url else url
+
+
+def _inline(soup: BeautifulSoup, find_page: Callable[[str, str], str | None]) -> None:
+    """Đổi các thẻ mà lấy chữ thuần sẽ mất thông tin (ngày, link, khung ghi chú) thành chữ."""
+    for panel in soup.find_all("ac:adf-extension"):  # khung ghi chú kiểu mới chứa hai bản của cùng nội dung
+        if panel.find("ac:adf-content"):
+            for copy in panel.find_all("ac:adf-fallback"):
+                copy.decompose()
+    for attribute in soup.find_all("ac:adf-attribute"):
+        attribute.decompose()
+    for time in soup.find_all("time"):
+        time.replace_with(_date(time.get("datetime", "")) or time.get_text())
+    for link in soup.find_all("ac:link"):
+        body = link.find(["ac:link-body", "ac:plain-text-link-body"])
+        text = body.get_text(" ") if body else ""
+        page, file = link.find("ri:page"), link.find("ri:attachment")
+        if page and (title := page.get("ri:content-title")):
+            url = find_page(title, page.get("ri:space-key", ""))
+            text = text.strip() or title
+            if not url and text != title:
+                text = f"{text} (trang “{title}”)"
+            link.replace_with(_link(text, url))
+        else:
+            link.replace_with(text or (file.get("ri:filename", "") if file else ""))
+    for link in soup.find_all("a"):
+        link.replace_with(_link(link.get_text(" "), link.get("href")))
+    soup.smooth()
+
+
+def _table(rows: list[Tag], text_of: Callable[[Tag], str]) -> list[list[str]]:
+    """Trải ô gộp ra mọi hàng và cột mà nó phủ, để mỗi hàng tự đủ nghĩa; gộp các hàng tiêu đề thành một."""
+    def span(cell: Tag, name: str) -> int:
+        value = cell.get(name, "1")
+        return min(max(int(value), 1), 100) if value.isdecimal() else 1
+
+    grid: list[dict[int, str]] = [{} for _ in rows]
+    header = 0
+    for i, row in enumerate(rows):
+        cells = row.find_all(["td", "th"], recursive=False)
+        if header == i and cells and all(c.name == "th" for c in cells):
+            header = i + 1
+        column = 0
+        for cell in cells:
+            while column in grid[i]:
+                column += 1
+            for below in grid[i:i + span(cell, "rowspan")]:
+                below.update({column + k: text_of(cell) for k in range(span(cell, "colspan"))})
+            column += span(cell, "colspan")
+    table = [[row.get(k, "") for k in range(max(row, default=-1) + 1)] for row in grid]
+    if 1 < header < len(table):
+        width = max(map(len, table[:header]))
+        columns = [[row[k] for row in table[:header] if k < len(row) and row[k]] for k in range(width)]
+        table[:header] = [[" - ".join(dict.fromkeys(column)) for column in columns]]
+    return [row for row in table if any(row)]
+
+
+def parse_storage(page: ConfluencePage, find_page: Callable[[str, str], str | None] = lambda title, space: None) -> Parsed:
     soup = BeautifulSoup(page.storage, "html.parser")
+    _inline(soup, find_page)
     warnings = []
     images = len(soup.find_all(["ac:image"]))
     if images:
@@ -140,9 +236,7 @@ def parse_storage(page: ConfluencePage) -> Parsed:
             elif child.name in ("ul", "ol"):
                 add_text("\n".join(items(child, 0)))
             elif child.name == "table":
-                rows = [[text_of(c) for c in tr.find_all(["td", "th"], recursive=False)]
-                        for tr in child.find_all("tr") if tr.find_parent("table") is child]
-                rows = [r for r in rows if any(r)]
+                rows = _table([tr for tr in child.find_all("tr") if tr.find_parent("table") is child], text_of)
                 if rows:
                     blocks.append(Block("table", rows=rows))
             elif child.name in ("p", "pre", "blockquote", "ac:plain-text-body"):

@@ -100,7 +100,8 @@ class Worker:
         try:
             for page in client.tree(client.resolve(payload["url"]), payload.get("children", False)):
                 try:
-                    save_document(self.db, parse_storage(page), source_type="confluence", source_ref=page.id,
+                    parsed = parse_storage(page, lambda title, space: client.find_page(title, space, page))
+                    save_document(self.db, parsed, source_type="confluence", source_ref=page.id,
                                   source_url=page.url, user=user)
                     saved += 1
                     log(f"Đã lấy: {page.title}")

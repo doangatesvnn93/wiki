@@ -52,6 +52,10 @@ def test_long_tables_repeat_header_and_no_text_is_lost():
     assert all(len(c.text) <= MAX_CHARS + 10 and c.heading == "T > H" for c in chunks)
 
 
+def storage_blocks(html, find_page=lambda title, space: None):
+    return parse_storage(ConfluencePage("1", "Trang", "", html), find_page).blocks
+
+
 STORAGE = """<h1>Tra soát</h1><p>Thời hạn <strong>45</strong> ngày&nbsp;làm việc.</p>
 <ul><li>Bước 1<ul><li>Chi tiết</li></ul></li><li>Bước 2</li></ul>
 <ac:structured-macro ac:name="info"><ac:parameter ac:name="title">ẩn</ac:parameter><ac:rich-text-body><p>Lưu ý quan trọng</p></ac:rich-text-body></ac:structured-macro>
@@ -108,3 +112,47 @@ def test_confluence_server(monkeypatch, tmp_path):
     assert client.resolve("https://wiki.local/ctx/pages/viewpage.action?pageId=7") == "7"
     page_id = client.resolve("https://wiki.local/ctx/display/NV/Tra+so%C3%A1t")
     assert client.page(page_id).title == "Tra soát"
+
+
+def test_confluence_dates_links_and_panels_are_kept():
+    html = """<p>Hiệu lực: <time datetime="2027-02-01" />.</p>
+    <p>Theo <a href="https://x.vn/a (1)">quy [định]</a>, <a href="javascript:alert(1)">bấm</a>.</p>
+    <p><ac:link><ri:page ri:space-key="BRD" ri:content-title="QD-02 Hạn mức" /><ac:link-body>hạn mức</ac:link-body></ac:link></p>
+    <p><ac:link><ri:page ri:content-title="Trang đã xoá" /><ac:link-body>xem đây</ac:link-body></ac:link></p>
+    <p><ac:link><ri:page ri:content-title="Chỉ có tên" /></ac:link></p>
+    <ac:adf-extension><ac:adf-node type="panel"><ac:adf-attribute key="panel-type">note</ac:adf-attribute>
+    <ac:adf-content><p>Lưu ý</p></ac:adf-content></ac:adf-node><ac:adf-fallback><p>Lưu ý</p></ac:adf-fallback></ac:adf-extension>"""
+    pages = {("QD-02 Hạn mức", "BRD"): "https://x.vn/wiki/spaces/BRD/pages/7"}
+    assert [b.text for b in storage_blocks(html, lambda title, space: pages.get((title, space)))] == [
+        "Hiệu lực: 01/02/2027.", "Theo [quy (định)](https://x.vn/a%20%281%29), bấm.", "[hạn mức](https://x.vn/wiki/spaces/BRD/pages/7)",
+        "xem đây (trang “Trang đã xoá”)", "Chỉ có tên", "Lưu ý"]
+
+
+def test_confluence_merged_cells_keep_their_columns():
+    body = """<table><tbody><tr><th>Dịch vụ</th><th>Mức</th><th>Từ</th><th>Đến</th></tr>
+    <tr><td rowspan="2">QR</td><td>1</td><td colspan="2">Không được</td></tr><tr><td>2</td><td>50</td><td>100</td></tr></tbody></table>"""
+    assert storage_blocks(body)[0].rows == [["Dịch vụ", "Mức", "Từ", "Đến"], ["QR", "1", "Không được", "Không được"], ["QR", "2", "50", "100"]]
+    header = """<table><tr><th rowspan="2">Sự kiện</th><th colspan="2">Kênh</th></tr><tr><th>SMS</th><th>Email</th></tr>
+    <tr><td>OTP</td><td>Có</td><td>Không</td></tr></table>"""
+    assert storage_blocks(header)[0].rows == [["Sự kiện", "Kênh - SMS", "Kênh - Email"], ["OTP", "Có", "Không"]]
+    huge = '<table><tr><td rowspan="999999999" colspan="999999999">x</td></tr><tr><td colspan="abc">y</td></tr></table>'
+    assert len(storage_blocks(huge)[0].rows) == 2
+
+
+@pytest.mark.parametrize("kind, base", [("cloud", "https://x.atlassian.net"), ("server", "https://x.vn")])
+def test_confluence_finds_linked_page_once(monkeypatch, tmp_path, kind, base):
+    calls = []
+
+    def handler(request):
+        calls.append((request.url.path, dict(request.url.params)))
+        if request.url.path.endswith("/spaces"):
+            return httpx.Response(200, json={"results": [{"id": 88}]})
+        if request.url.params.get("title") != "Có":
+            return httpx.Response(500)
+        return httpx.Response(200, json={"results": [{"_links": {"webui": "/spaces/A/pages/7/Ten+dai"}}]})
+    client = _client(monkeypatch, tmp_path, kind, base, handler)
+    page = ConfluencePage("1", "T", "", "", "42")
+    wanted = client.base + "/spaces/A/pages/7"
+    assert [client.find_page("Có", "", page), client.find_page("Có", "", page), client.find_page("Hỏng", "", page)] == [wanted, wanted, None]
+    assert len(calls) == 2 and "42" in calls[0][1].values()
+    assert client.find_page("Có", "A", page) == wanted

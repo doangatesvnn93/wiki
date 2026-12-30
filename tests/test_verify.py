@@ -1,4 +1,4 @@
-from app.verify import check_page, tidy
+from app.verify import check_page, cite_verbatim, quote_sources, tidy, unused_sources
 
 SRC = {1: "Hạn mức\n5.000.000 đồng từ 05/2024, phí 0,5%", 2: "Duyệt trong 2 ngày"}
 
@@ -74,3 +74,22 @@ def test_tidy_drops_source_list_whatever_it_is_called():
     assert tidy(page + "\n\n## Nguồn\n1. Phạm vi áp dụng\n2. Mẫu - Quy định", set(), headings) == page
     extra = page + "\n\n## Nguồn\n- Mẫu - Quy định\n- Thông tư 39"  # có tên lạ: giữ lại để bộ kiểm tra báo
     assert tidy(extra, set(), headings) == extra
+
+
+def test_verbatim_text_gets_its_missing_citation_and_nothing_else_does():
+    sources = {1: "Lịch\n| Giờ | Việc |\n| --- | --- |\n| 02:30 | Nhận file đối soát |\n| 03:00 | So khớp tự động |",
+               2: "Phí\nRút tiền thu 3.300 đồng mỗi lần.\n\nÁp dụng cho mọi khách hàng.", 3: "Khác\nÁp dụng cho mọi khách hàng."}
+    body = "## A\n\n| Giờ | Việc |\n|---|---|\n| 02:30 | Nhận file đối soát |\n| 04:00 | So khớp tự động |\n\n- Rút tiền thu 3.300 đồng mỗi lần"
+    fixed = cite_verbatim(body, sources)
+    assert "Nhận file đối soát [#1] |" in fixed and "mỗi lần [#2]" in fixed and "| 04:00 | So khớp tự động |" in fixed
+    for unsure in ("Áp dụng cho mọi khách hàng.",                                    # có ở hai đoạn
+                   "- Rút tiền thu 3.300 đồng mỗi lần\n- Hoàn phí trong ngày làm việc",  # một dòng không có nguồn
+                   "Rút tiền không thu 3.300 đồng mỗi lần."):
+        assert cite_verbatim(unsure, sources) == unsure
+
+
+def test_quoted_sources_pass_the_check_and_cannot_forge_citations():
+    sources = {1: "T > Lịch\n| Giờ | Việc |\n| --- | --- |\n| 02:30 | Nhận file |\n\nXem [#2] và [[phi]]", 2: "T > B\nMột\n\nHai"}
+    assert unused_sources("Ý [#2]", sources) == [1]
+    body = quote_sources([1, 2], sources)
+    assert check_page(body, sources, set()) == [] and "[#2] và" not in body and body.startswith("## Lịch")

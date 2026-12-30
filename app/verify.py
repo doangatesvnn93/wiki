@@ -86,6 +86,64 @@ def tidy(body: str, slugs: set[str], headings: set[str] = frozenset()) -> str:
     return re.sub(r"\n{3,}", "\n\n", "\n".join(reversed(kept))).strip()
 
 
+def _words(text: str) -> str:
+    """Giữ dấu tiếng Việt: chỉ bỏ qua khác biệt về dấu câu và cách trình bày."""
+    return f" {' '.join(re.findall(r'[^\W_]+', text.lower()))} "
+
+
+def cite_verbatim(body: str, sources: dict[int, str]) -> str:
+    """Thêm trích dẫn cho khối chép nguyên văn từ đúng một đoạn nguồn mà model quên ghi.
+
+    Không nới bộ kiểm tra: mọi dòng của khối phải có nguyên văn trong đoạn đó, nếu không thì để nguyên."""
+    texts = {i: _words(s.split("\n", 1)[-1]) for i, s in sources.items()}
+
+    def source(lines: list[str]) -> int | None:
+        wanted = [_words(re.sub(r"^\s*(?:[-*]|\d+[.)])\s+", "", l)) for l in lines]
+        if not wanted or any(len(w.split()) < 3 for w in wanted):
+            return None
+        found = [i for i, text in texts.items() if all(w in text for w in wanted)]
+        return found[0] if len(found) == 1 else None
+
+    parts = re.split(r"(\n\s*\n)", body)
+    for n, part in enumerate(parts):
+        lines = part.splitlines()
+        content = [l for l in lines if l.strip() and not re.match(r"\s*#{1,6}\s", l)]
+        if not content:
+            continue
+        if content[0].lstrip().startswith("|"):
+            start = lines.index(content[0]) + 2
+            for k in range(start, len(lines)):
+                line = lines[k].rstrip()
+                if line.startswith("|") and line.endswith("|") and not CITE.search(line) and (i := source([line])):
+                    lines[k] = f"{line[:-1].rstrip()} [#{i}] |"
+            parts[n] = "\n".join(lines)
+        elif not CITE.search(part) and (i := source(content)):
+            parts[n] = f"{part.rstrip()} [#{i}]"
+    return "".join(parts)
+
+
+def unused_sources(body: str, sources: dict[int, str]) -> list[int]:
+    return sorted(sources.keys() - {int(i) for i in CITE.findall(body)})
+
+
+def quote_sources(ids: list[int], sources: dict[int, str]) -> str:
+    """Chép nguyên văn các đoạn nguồn kèm trích dẫn, cho phần model không đưa vào trang."""
+    out, previous = [], None
+    for i in ids:
+        heading, text = sources[i].split("\n", 1)
+        if heading != previous:
+            out.append(f"## {heading.split(' > ')[-1]}")
+            previous = heading
+        # Chữ trong tài liệu không được trở thành trích dẫn hay liên kết của wiki.
+        for part in text.replace("[#", "[ #").replace("[[", "[ [").split("\n\n"):
+            if part.startswith("|"):
+                lines = part.split("\n")
+                out.append("\n".join(lines[:2] + [f"{l.rstrip()[:-1].rstrip()} [#{i}] |" for l in lines[2:]]))
+            elif part.strip():
+                out.append(f"{part.rstrip()} [#{i}]")
+    return "\n\n".join(out)
+
+
 def check_page(body: str, sources: dict[int, str], slugs: set[str]) -> list[str]:
     """Trả về danh sách lỗi; rỗng nghĩa là đạt. `sources`: chunk_id -> nội dung."""
     issues = []

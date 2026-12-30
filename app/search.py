@@ -46,6 +46,11 @@ def fold(text: str) -> str:
     return " ".join(re.findall(r"[a-z0-9]+", "".join(c for c in text if not unicodedata.combining(c))))
 
 
+def without_urls(text: str) -> str:
+    """Giữ chữ của link, bỏ địa chỉ: địa chỉ chỉ để bấm, đưa vào tìm kiếm thì thành nhiễu."""
+    return re.sub(r"https?://\S+", "", re.sub(r"\]\(https?://[^)\s]*\)", "]", text))
+
+
 def slugify(text: str) -> str:
     return fold(text).replace(" ", "-")[:80].strip("-") or "trang"
 
@@ -95,7 +100,7 @@ class Search:
                                           ORDER BY id LIMIT %s""", (self.embedder.name, EMBED_BATCH)).fetchall()
                 if not rows:
                     return done
-                vectors = self.embedder.documents([f"{r['heading']}\n{r['text']}" for r in rows])
+                vectors = self.embedder.documents([f"{r['heading']}\n{without_urls(r['text'])}" for r in rows])
                 if any(len(v) != DIMENSIONS for v in vectors):
                     raise ValueError(f"Model embedding {self.embedder.name} không trả về {DIMENSIONS} chiều.")
                 with self.db.connect() as con:

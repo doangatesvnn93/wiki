@@ -15,12 +15,15 @@ from pydantic import BaseModel, ConfigDict
 
 from .config import Settings
 from .db import Database
-from .llm import LLM, LLMError
-from .search import Search, index_page, slugify
+from .llm import LLM, LLMError, Truncated
+from .search import STOPWORDS, Search, fold, index_page, slugify
 from .trace import node
-from .verify import check_page, tidy
+from .verify import check_page, cite_verbatim, quote_sources, tidy, unused_sources
 
 CATEGORIES = ["Quy trình", "Quy định", "Sản phẩm", "Hệ thống", "Biểu mẫu", "Thuật ngữ", "Khác"]
+
+# Chữ có trong tên của mọi loại trang, không cho biết trang nói về gì.
+GENERIC = STOPWORDS | set("quy trinh dinh huong dan thong tin noi dung chinh sach nghiep vu khach hang".split())
 
 RULES = """Bạn xây wiki nội bộ từ tài liệu nghiệp vụ của doanh nghiệp. Viết tiếng Việt, giữ nguyên thuật ngữ, mã, tên \
 màn hình và tên trường như trong tài liệu.
@@ -199,11 +202,13 @@ class WikiBuilder:
     def _load(self, state: BuildState) -> dict:
         with self.db.connect() as con:
             # Đoạn bị bỏ sót lần trước được thử lại ở lần build này.
-            chunks = [dict(c) for c in con.execute("""SELECT * FROM chunks WHERE state IN ('new','uncovered')
-                                                      ORDER BY document_id, ord""")]
+            chunks = [dict(c) for c in con.execute("""SELECT c.*, d.title AS document FROM chunks c JOIN documents d ON d.id=c.document_id
+                                                      WHERE c.state IN ('new','uncovered') ORDER BY c.document_id, c.ord""")]
         batches, size = [], 0
         for chunk in chunks:
-            if not batches or size + len(chunk["text"]) > self.llm.max_chars:
+            # Đưa nhiều tài liệu một lúc thì model nhỏ dồn hết vào một trang có sẵn.
+            other = self.llm.small and batches and batches[-1][0]["document_id"] != chunk["document_id"]
+            if not batches or other or size + len(chunk["text"]) > self.llm.max_chars:
                 batches.append([])
                 size = 0
             batches[-1].append(chunk)
@@ -245,9 +250,16 @@ class WikiBuilder:
             alive = {r["id"] for r in con.execute("SELECT id FROM chunks")}  # tài liệu có thể vừa bị xoá
             for page in plan.pages:
                 ids = set(page.chunk_ids) & valid & alive
+                if self.llm.small:
+                    ids -= assigned  # model nhỏ hay chép cùng danh sách đoạn cho mọi trang
                 if not ids:
                     continue
                 slug = slugify(page.slug or page.title)
+                if self.llm.small and not self._belongs(con, slug, [c for c in batch if c["id"] in ids]):
+                    document = batch[0]["document"]
+                    self.log(f"“{document}” không cùng chủ đề với trang “{page.title}”, để thành trang riêng")
+                    slug = slugify(document)
+                    page = page.model_copy(update={"title": document, "summary": f"Nội dung của tài liệu {document}."})
                 category = page.category if page.category in CATEGORIES else "Khác"
                 con.execute("""INSERT INTO pages (slug, title, category, summary) VALUES (%s,%s,%s,%s)
                                ON CONFLICT(slug) DO UPDATE SET dirty=true""", (slug, page.title, category, page.summary))
@@ -260,6 +272,20 @@ class WikiBuilder:
             con.cursor().executemany("UPDATE chunks SET state='skipped', skip_reason=%s WHERE id=%s",
                             [(reason, i) for i, reason in skipped.items()])
         return [c for c in batch if c["id"] in alive and c["id"] not in assigned and c["id"] not in skipped]
+
+    def _belongs(self, con, slug: str, chunks: list) -> bool:
+        """Các đoạn này có được vào trang `slug` không: trang mới, trang đã dùng tài liệu này, hoặc trang cùng chủ đề còn chỗ."""
+        page = con.execute("SELECT id, title FROM pages WHERE slug=%s", (slug,)).fetchone()
+        if not page:
+            return True
+        sources = con.execute("""SELECT c.document_id, length(c.text) AS size FROM chunks c
+                                 JOIN page_sources s ON s.chunk_id=c.id WHERE s.page_id=%s""", (page["id"],)).fetchall()
+        if any(s["document_id"] == chunks[0]["document_id"] for s in sources):
+            return True
+        topic = set(fold(page["title"]).split()) - GENERIC
+        words = set(fold(" ".join(c["heading"] for c in chunks)).split())
+        size = sum(s["size"] for s in sources) + sum(len(c["text"]) for c in chunks)
+        return bool(topic) and len(topic & words) >= 0.6 * len(topic) and size <= self.llm.max_chars
 
     # --- Bước 2: dọn trang mất hết nguồn, chọn trang cần viết ---
 
@@ -320,13 +346,29 @@ class WikiBuilder:
         prompts = [f"{intro}{_render(group)}\n\n{ask}" + (
             f"\nTài liệu dài nên trang được viết làm {len(groups)} phần. Đây là phần {n}; chỉ viết nội dung của các đoạn trên."
             if len(groups) > 1 else "") for n, group in enumerate(groups, 1)]
+        drafts = [self._write_group(group, prompt, f"{intro}%s\n\n{ask}\nChỉ viết nội dung của các đoạn trên.")
+                  for group, prompt in zip(groups, prompts)]
         return {"prompts": prompts, "sources": {c["id"]: f"{c['heading']}\n{c['text']}" for c in chunks},
-                "slugs": {o["slug"] for o in others}, "draft": "\n\n".join(map(self._draft, prompts))}
+                "slugs": {o["slug"] for o in others}, "draft": "\n\n".join(drafts)}
+
+    def _write_group(self, group: list, prompt: str, template: str) -> str:
+        """Bản viết bị cắt giữa chừng thì chia đôi nguồn và viết lại, không giữ bản cụt."""
+        try:
+            return self._draft(prompt)
+        except Truncated:
+            if len(group) == 1:
+                return ""  # _save_node sẽ chép nguyên văn đoạn này
+            middle = len(group) // 2
+            before, after = template.split("%s", 1)
+            return "\n\n".join(self._write_group(half, before + _render(half) + after, template)
+                               for half in (group[:middle], group[middle:]))
 
     def _split(self, chunks: list) -> list[list]:
+        # Bản viết dài gần bằng nguồn, mà model nhỏ chỉ được sinh một phần ba cửa sổ ngữ cảnh.
+        limit = self.llm.max_chars // 2 if self.llm.small else self.llm.max_chars
         groups, size = [], 0
         for chunk in chunks:
-            if not groups or size + len(chunk["text"]) > self.llm.max_chars:
+            if not groups or size + len(chunk["text"]) > limit:
                 groups.append([])
                 size = 0
             groups[-1].append(chunk)
@@ -338,7 +380,7 @@ class WikiBuilder:
 
     def _check(self, state: PageState) -> dict:
         headings = {s.split("\n", 1)[0] for s in state["sources"].values()}
-        draft = tidy(state["draft"], state["slugs"], headings)
+        draft = cite_verbatim(tidy(state["draft"], state["slugs"], headings), state["sources"])
         issues = check_page(draft, state["sources"], state["slugs"])
         if "body" in state and len(issues) > len(state["issues"]):
             return {}  # bản sửa tệ hơn thì giữ bản cũ
@@ -353,11 +395,19 @@ class WikiBuilder:
         prompt = (f"{state['prompts'][0]}\n\n<ban_nhap>\n{state['body']}\n</ban_nhap>\n\nBản nháp trên có các lỗi sau. Sửa "
                   "hết lỗi, giữ nguyên phần đã đúng, trả về toàn bộ trang. Ý nào không có nguồn thì bỏ.\n- "
                   + "\n- ".join(state["issues"]))
-        return {"draft": self._draft(prompt), "repaired": True}
+        try:
+            return {"draft": self._draft(prompt), "repaired": True}
+        except Truncated:
+            return {"draft": state["body"], "repaired": True}
 
     def _save_node(self, state: PageState) -> dict:
-        self._save(state["page"]["id"], state["body"], state["issues"], set(state["sources"]))
-        return {}
+        body, issues, sources = state["body"], state["issues"], state["sources"]
+        if missing := unused_sources(body, sources):
+            self.log(f"“{state['page']['title']}”: model bỏ sót {len(missing)}/{len(sources)} đoạn, chép nguyên văn vào cuối trang")
+            body = f"{body}\n\n{quote_sources(missing, sources)}".strip()
+            issues = check_page(body, sources, state["slugs"])
+        self._save(state["page"]["id"], body, issues, set(sources))
+        return {"body": body, "issues": issues}
 
     def _save(self, page_id: int, body: str, issues: list[str], used: set[int]) -> None:
         with self.db.connect() as con:

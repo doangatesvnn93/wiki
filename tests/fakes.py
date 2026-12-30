@@ -14,6 +14,7 @@ class FakeLLM:
     """Mỗi mục cấp 1 thành một trang; thân trang chép lại đoạn nguồn kèm trích dẫn."""
 
     max_chars = 200_000
+    small = False
     links = True
     max_chunks = 12
 

@@ -6,7 +6,7 @@ from http.server import BaseHTTPRequestHandler, HTTPServer
 import pytest
 
 from app.harness import Draft
-from app.llm import Citation, ClaudeLLM, LLMError, OllamaLLM, Source, Text, closest_passage, parse_markers
+from app.llm import Citation, ClaudeLLM, LLMError, OllamaLLM, Source, Text, Truncated, closest_passage, parse_markers
 
 
 def sse(blocks, stop="end_turn"):
@@ -142,3 +142,13 @@ def test_ollama_errors_say_what_to_do(qwen):
 def test_quote_picks_the_table_row_not_the_header():
     table = "| Gói | Mỗi giao dịch (VND) | Mỗi ngày (VND) |\n| --- | --- | --- |\n| Nâng cao | 300.000.000 | 500.000.000 |\n| Ưu tiên | 1.000.000.000 | 3.000.000.000 |"
     assert closest_passage("Hạn mức mỗi giao dịch của gói Ưu tiên là 1.000.000.000 VND", table).startswith("| Ưu tiên")
+
+
+def test_cut_off_output_is_not_accepted(qwen):
+    """LangChain đọc được cả JSON bị cắt giữa chừng, nên bản cụt từng được lưu như bản đủ."""
+    qwen.replies = [ndjson('{"body": "Một nửa').replace(b'"stop"', b'"length"')]
+    with pytest.raises(Truncated):
+        qwen.qwen.structured("s", "p", Draft, "low")
+    qwen.replies = [sse([('{"body": "Một nửa', None)], "max_tokens")]
+    with pytest.raises(Truncated):
+        qwen.llm.structured("s", "p", Draft, "low")

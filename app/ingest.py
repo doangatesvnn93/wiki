@@ -15,7 +15,7 @@ from .db import Database
 from .parsers import Block, Parsed, ParseError
 from .parsers.docx import parse_docx
 from .parsers.pdf import parse_pdf
-from .search import fold
+from .search import fold, without_urls
 from .versions import Choice, compare, flatten, looks_partial, merge, outline
 
 # Mọi file đang được giữ, để không xoá nhầm file còn nơi khác dùng.
@@ -123,7 +123,7 @@ def _write_version(con, doc: dict, blocks: list[Block], warnings: list[str], *, 
         con.execute(
             """INSERT INTO chunks (document_id, ord, heading, page, text, hash, fts)
                VALUES (%s,%s,%s,%s,%s,%s,to_tsvector('simple', %s))""",
-            (doc_id, ord_, chunk.heading, chunk.page, chunk.text, chunk.hash, fold(f"{chunk.heading}\n{chunk.text}")))
+            (doc_id, ord_, chunk.heading, chunk.page, chunk.text, chunk.hash, fold(f"{chunk.heading}\n{without_urls(chunk.text)}")))
         added += 1
     gone = [i for ids in existing.values() for i in ids]
     _drop_chunks(con, gone)

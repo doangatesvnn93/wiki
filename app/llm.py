@@ -30,6 +30,10 @@ class LLMError(Exception):
     """Lỗi hiển thị được cho người dùng."""
 
 
+class Truncated(LLMError):
+    """Model viết chạm giới hạn độ dài nên kết quả bị cụt."""
+
+
 @dataclass
 class Source:
     """Một nguồn đưa cho model khi trả lời; index trong danh sách là document_index."""
@@ -50,6 +54,7 @@ class Citation:
 
 class LLM(Protocol):
     max_chars: int  # lượng chữ nguồn tối đa cho một lần gọi
+    small: bool     # model nhỏ: chia việc nhỏ hơn và để code kiểm soát việc chia trang
     links: bool     # có cho model đặt liên kết giữa các trang không
     max_chunks: int # số đoạn tài liệu đưa vào khi trả lời; model nhỏ dễ trả lời sai khi có nhiều đoạn không liên quan
 
@@ -71,6 +76,7 @@ def _readable(exc: anthropic.APIError) -> LLMError:
 
 class ClaudeLLM:
     max_chars = 200_000
+    small = False
     links = True
     max_chunks = 12
 
@@ -99,6 +105,8 @@ class ClaudeLLM:
             stop = result["raw"].response_metadata.get("stop_reason")
             if stop == "refusal":
                 raise LLMError("Claude từ chối xử lý nội dung này.")
+            if stop == "max_tokens":
+                raise Truncated("Claude viết quá dài nên kết quả bị cắt.")
             if stop == "end_turn" and result["parsed"] is not None:
                 return result["parsed"]
             reason = "kết quả không đúng cấu trúc" if stop == "end_turn" else stop or "không rõ"
@@ -143,6 +151,7 @@ Mỗi tài liệu có một số thứ tự. Sau mỗi ý, ghi số của tài l
 
 
 class OllamaLLM:
+    small = True
     links = False  # Qwen 8B bịa thêm câu không có trong nguồn để có chỗ đặt liên kết, và verify.py không bắt được
     max_chunks = 6
 
@@ -173,6 +182,9 @@ class OllamaLLM:
                 result = runnable.invoke([SystemMessage(system), HumanMessage(prompt)])
             except (ollama.ResponseError, httpx.HTTPError, ConnectionError) as exc:
                 raise self._readable(exc) from exc
+            # JSON bị cắt giữa chừng vẫn được LangChain đọc thành kết quả "hợp lệ", nên phải xem lý do dừng trước.
+            if result["raw"].response_metadata.get("done_reason") == "length":
+                raise Truncated(f"{self.model} viết quá dài nên kết quả bị cắt.")
             if result["parsed"] is not None:
                 return result["parsed"]
         raise LLMError(f"{self.model} không trả về kết quả đúng cấu trúc.")

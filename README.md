@@ -49,8 +49,8 @@ tài liệu -> đoạn -> phân trang -> viết trang -> kiểm tra -> xuất b�
 ```
 
 1. **Đọc**: tách tài liệu thành các đoạn, giữ mục và số trang. DOCX đọc cả bảng, tracked changes và content control.
-2. **Phân trang**: model xếp từng đoạn vào trang theo chủ đề, dùng lại trang đã có. Đoạn bị bỏ sót được hỏi lại một lần, sau đó hiện ở mục Tài liệu.
-3. **Viết**: mỗi trang được viết chỉ từ các đoạn của nó, có thể gộp nhiều tài liệu. Chỗ các nguồn mâu thuẫn được nêu rõ.
+2. **Phân trang**: model xếp từng đoạn vào trang theo chủ đề, dùng lại trang đã có. Đoạn bị bỏ sót được hỏi lại một lần, sau đó hiện ở mục Tài liệu. Với model Ollama, mỗi lần chỉ phân trang một tài liệu, và code chỉ cho gộp vào trang có sẵn khi tên trang trùng chủ đề; không trùng thì tài liệu thành trang riêng.
+3. **Viết**: mỗi trang được viết chỉ từ các đoạn của nó, có thể gộp nhiều tài liệu. Chỗ các nguồn mâu thuẫn được nêu rõ. Bản viết bị cắt vì quá dài thì chia đôi nguồn và viết lại. Đoạn nào model không trích dẫn thì được chép nguyên văn vào cuối trang và ghi trong tiến trình.
 4. **Kiểm tra** (`app/verify.py`, không dùng model): trích dẫn phải đúng nguồn, khối nội dung nào cũng có trích dẫn, mọi con số phải có trong đoạn được trích, liên kết phải tồn tại. Model Ollama không được đặt liên kết giữa các trang, vì Qwen 8B hay bịa thêm câu để có chỗ đặt. Kiểm tra này bắt số sai và nguồn sai, nhưng không bắt được câu diễn giải sai ý.
 5. **Xuất bản**: trang đạt thì hiện ngay. Trang không đạt chờ BA duyệt, và chưa được dùng để trả lời.
 
@@ -98,6 +98,7 @@ Wiki, câu hỏi và tài khoản nằm trong PostgreSQL (volume `db-data`), fil
 
 - PDF scan và chữ trong hình, sơ đồ chưa được đọc; hệ thống báo rõ khi gặp.
 - Hai file khác nhau nhưng trùng tên được coi là hai bản của cùng một tài liệu.
+- Link trong Confluence giữ được địa chỉ; link trong DOCX và PDF chỉ còn phần chữ. Ô gộp được trải ra với Confluence, chưa làm với DOCX.
 - Trang con nằm trong thư mục (folder) của Confluence Cloud chưa được lấy; hãy dán link từng trang.
 
 ## Kiểm thử

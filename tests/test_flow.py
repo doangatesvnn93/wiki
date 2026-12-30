@@ -6,11 +6,11 @@ from cryptography.hazmat.primitives.asymmetric import rsa
 from fastapi.testclient import TestClient
 
 from app.config import load_settings
-from app.harness import WikiBuilder
-from app.llm import LLMError
+from app.harness import Draft, Plan, PlannedPage, WikiBuilder
+from app.llm import LLMError, Truncated
 from app.search import Search, fuse
 from tests.conftest import auth
-from tests.fakes import FakeEmbedder
+from tests.fakes import DOAN, FakeEmbedder
 from tests.samples import make_docx, make_pdf
 from tests.test_parsers import STORAGE
 
@@ -251,3 +251,57 @@ def test_first_question_is_searched_as_is(make_app, llm, tmp_path, monkeypatch, 
         embedder.query = lambda _: 1 / 0
         ask(c, "xyzzy", "cuoc-hoi-2")  # không tìm thấy gì thì viết lại rồi tìm thêm một lần, không lặp mãi
         assert rewrites() == first + 2
+
+
+def test_small_model_cannot_dump_documents_into_an_unrelated_page(client, upload, llm, tmp_path):
+    """Qwen từng xếp mọi đoạn của 18 tài liệu vào cả hai trang có sẵn."""
+    upload(make_docx(tmp_path / "a.docx"))
+    client.work()
+    llm.small, real = True, llm.structured
+
+    def dump(system, prompt, schema, effort):
+        if schema is not Plan:
+            return real(system, prompt, schema, effort)
+        ids = [int(i) for i, _, _ in DOAN.findall(prompt)]
+        assert len({h.split(" > ")[0] for _, h, _ in DOAN.findall(prompt)}) == 1  # mỗi lần chỉ một tài liệu
+        return Plan(skipped=[], pages=[PlannedPage(slug=s, title=t, category="Quy định", summary="x", chunk_ids=ids) for s, t in (
+            ("han-muc-chuyen-khoan", "Hạn mức chuyển khoản"), ("quy-trinh-nang-han-muc", "Quy trình nâng hạn mức"))])
+    llm.structured = dump
+    upload(make_pdf(tmp_path / "Tiền gửi.pdf"))
+    upload(make_docx(tmp_path / "Hạn mức chuyển khoản 2.docx"))
+    client.work()
+    found = pages(client)
+    assert set(found) == {"han-muc-chuyen-khoan", "quy-trinh-nang-han-muc", "tien-gui"}
+    titles = {s["title"] for s in client.get("/api/pages/han-muc-chuyen-khoan").json()["sources"]}
+    assert titles == {"a", "Hạn mức chuyển khoản 2"}  # cùng chủ đề thì vẫn gộp
+    assert {s["title"] for s in client.get("/api/pages/quy-trinh-nang-han-muc").json()["sources"]} == {"a"}
+
+
+def test_text_the_model_leaves_out_is_quoted_in_the_page(client, upload, llm, tmp_path):
+    real = llm.structured
+    llm.structured = lambda s, p, schema, e: Draft(body="") if schema is Draft else real(s, p, schema, e)
+    upload(make_docx(tmp_path / "a.docx"))
+    client.work()
+    page = client.get("/api/pages/han-muc-chuyen-khoan").json()
+    assert page["status"] == "published" and "500.000.000" in page["body"]
+    assert "chép nguyên văn" in client.get("/api/jobs").json()[0]["log"]
+
+
+def test_cut_off_draft_is_written_again_in_halves(client, upload, llm, tmp_path):
+    real, sizes = llm.structured, []
+
+    def limited(system, prompt, schema, effort):
+        count = len(DOAN.findall(prompt))
+        if schema is Draft:
+            sizes.append(count)
+            if count > 1:
+                raise Truncated("dài")
+        if schema is Plan:
+            return Plan(skipped=[], pages=[PlannedPage(slug="mot-trang", title="Một trang", category="Quy định", summary="x",
+                                                       chunk_ids=[int(i) for i, _, _ in DOAN.findall(prompt)])])
+        return real(system, prompt, schema, effort)
+    llm.structured = limited
+    upload(make_docx(tmp_path / "a.docx"))
+    client.work()
+    assert sizes[0] > 1 and sizes[-1] == 1
+    assert client.get("/api/pages/mot-trang").json()["status"] == "published"
