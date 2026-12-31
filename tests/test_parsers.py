@@ -72,9 +72,9 @@ def test_confluence_storage():
     assert "hình" in parsed.warnings[0]
 
 
-def _client(monkeypatch, tmp_path, kind, base, handler):
+def _client(monkeypatch, tmp_path, kind, base, handler, token="t"):
     for key, value in dict(DATA_DIR=tmp_path, CONFLUENCE_TYPE=kind, CONFLUENCE_BASE_URL=base,
-                           CONFLUENCE_EMAIL="a@b.c", CONFLUENCE_TOKEN="t").items():
+                           CONFLUENCE_EMAIL="a@b.c", CONFLUENCE_TOKEN=token).items():
         monkeypatch.setenv(key, str(value))
     return ConfluenceClient(load_settings(), httpx.MockTransport(handler))
 
@@ -156,3 +156,44 @@ def test_confluence_finds_linked_page_once(monkeypatch, tmp_path, kind, base):
     assert [client.find_page("Có", "", page), client.find_page("Có", "", page), client.find_page("Hỏng", "", page)] == [wanted, wanted, None]
     assert len(calls) == 2 and "42" in calls[0][1].values()
     assert client.find_page("Có", "A", page) == wanted
+
+
+def test_confluence_old_server_uses_password_and_every_kind_of_link(monkeypatch, tmp_path):
+    def handler(request):
+        assert request.headers["authorization"].startswith("Basic ")
+        path, query = request.url.path, dict(request.url.params)
+        if path == "/ctx/rest/api/space/NV":
+            return httpx.Response(200, json={"homepage": {"id": 5}})
+        if path == "/ctx/rest/api/content/5/child/page":
+            if "start" in query:
+                return httpx.Response(200, json={"results": [{"id": 7}], "_links": {}})
+            return httpx.Response(200, json={"results": [{"id": 6}], "_links": {"next": "/ctx/rest/api/content/5/child/page?limit=100&start=100"}})
+        return httpx.Response(200, json={"results": []})
+    monkeypatch.setenv("CONFLUENCE_USERNAME", "u")
+    monkeypatch.setenv("CONFLUENCE_PASSWORD", "p")
+    client = _client(monkeypatch, tmp_path, "server", "https://wiki.local/ctx", handler, token="")
+    for link in ("/display/NV", "/display/NV/", "/spaces/viewspace.action?key=NV", "/spaces/NV/overview"):
+        assert client.resolve("https://wiki.local/ctx" + link) == "5", link
+    assert client.resolve("https://wiki.local/ctx/x/FgGU") == str(int.from_bytes(bytes.fromhex("160194"), "little"))
+    assert client.children("5") == ["6", "7"]
+    with pytest.raises(ParseError, match="Không tìm thấy trang"):
+        client.resolve("https://wiki.local/ctx/display/NV/Khong+co")
+
+
+@pytest.mark.parametrize("response, message", [
+    (httpx.Response(302, headers={"location": "https://sso.local"}), "SSO"), (httpx.Response(200, text="<html>"), "không trả về dữ liệu"),
+    (httpx.Response(403, headers={"X-Seraph-LoginReason": "AUTHENTICATION_DENIED"}), "CAPTCHA"), (httpx.Response(401), "từ chối")])
+def test_confluence_server_problems_are_explained(monkeypatch, tmp_path, response, message):
+    client = _client(monkeypatch, tmp_path, "server", "https://wiki.local", lambda request: response)
+    with pytest.raises(ParseError, match=message):
+        client.page("1")
+
+
+def test_confluence_macros_keep_text_or_are_reported():
+    html = """<p>Trạng thái: <ac:structured-macro ac:name="status"><ac:parameter ac:name="title">Đã duyệt</ac:parameter></ac:structured-macro></p>
+    <p>Xem <ac:link><ri:page ri:content-title="A" /><ac:plain-text-link-body><![CDATA[trang A]]></ac:plain-text-link-body></ac:link></p>
+    <ac:structured-macro ac:name="toc" /><ac:structured-macro ac:name="drawio"><ac:parameter ac:name="diagramName">x</ac:parameter></ac:structured-macro>
+    <ac:task-list><ac:task><ac:task-id>9</ac:task-id><ac:task-status>complete</ac:task-status><ac:task-body>Gửi hồ sơ</ac:task-body></ac:task></ac:task-list>"""
+    parsed = parse_storage(ConfluencePage("1", "T", "", html))
+    assert [b.text for b in parsed.blocks] == ["Trạng thái: Đã duyệt", "Xem trang A (trang “A”)", "[x] Gửi hồ sơ"]
+    assert parsed.warnings == ["Có 1 macro chưa được đọc (drawio); nội dung trong đó không vào wiki."]

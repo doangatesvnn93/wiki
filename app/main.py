@@ -268,9 +268,9 @@ def create_app(llm: LLM | None = None, embedder: Embedder | None = None, start_w
 
     @app.post("/api/confluence")
     def confluence(data: ConfluenceImport, user=editor):
-        if not (settings.confluence_base_url and settings.confluence_token):
+        if not settings.confluence_ready:
             raise HTTPException(422, "Chưa cấu hình Confluence. Quản trị viên cần đặt CONFLUENCE_BASE_URL và "
-                                     "CONFLUENCE_TOKEN.")
+                                     "CONFLUENCE_TOKEN (hoặc CONFLUENCE_USERNAME và CONFLUENCE_PASSWORD với Confluence Server cũ).")
         return {"job": worker.enqueue("confluence", user["username"], data.model_dump())}
 
     @app.get("/api/documents/{doc_id}")

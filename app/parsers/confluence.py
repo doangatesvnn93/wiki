@@ -1,4 +1,5 @@
 """Lấy trang Confluence (Cloud hoặc Server/Data Center) và đổi storage format sang Block."""
+import base64
 import re
 from collections.abc import Callable
 from dataclasses import dataclass
@@ -22,7 +23,7 @@ class ConfluencePage:
 
 class ConfluenceClient:
     def __init__(self, settings: Settings, transport: httpx.BaseTransport | None = None):
-        if not settings.confluence_base_url or not settings.confluence_token:
+        if not settings.confluence_ready:
             raise ParseError("Chưa cấu hình Confluence (CONFLUENCE_BASE_URL và CONFLUENCE_TOKEN).")
         self.cloud = settings.confluence_type == "cloud"
         self.base = settings.confluence_base_url
@@ -32,6 +33,8 @@ class ConfluenceClient:
         auth, headers = None, {"Accept": "application/json"}
         if self.cloud:
             auth = (settings.confluence_email, settings.confluence_token)
+        elif not settings.confluence_token:  # Server trước 7.9 chưa có personal access token
+            auth = (settings.confluence_username, settings.confluence_password)
         else:
             headers["Authorization"] = f"Bearer {settings.confluence_token}"
         self.http = httpx.Client(auth=auth, headers=headers, timeout=30, transport=transport)
@@ -45,14 +48,25 @@ class ConfluenceClient:
         try:
             r = self.http.get(url, params=params or None)
         except httpx.HTTPError as exc:
-            raise ParseError(f"Không kết nối được Confluence: {exc.__class__.__name__}.") from exc
+            if "CERTIFICATE_VERIFY_FAILED" in str(exc):
+                raise ParseError("Chứng chỉ HTTPS của Confluence do nội bộ công ty cấp nên portal chưa tin cậy được.") from exc
+            raise ParseError(f"Không kết nối được Confluence: {exc.__class__.__name__}. Kiểm tra VPN và CONFLUENCE_BASE_URL.") from exc
+        if "AUTHENTICATION_DENIED" in r.headers.get("X-Seraph-LoginReason", ""):
+            raise ParseError("Confluence đang bắt nhập CAPTCHA vì đăng nhập sai nhiều lần. Hãy đăng nhập lại bằng trình duyệt rồi thử lại.")
+        if r.is_redirect:
+            raise ParseError("Confluence chuyển sang trang đăng nhập (SSO) thay vì trả dữ liệu. Kiểm tra CONFLUENCE_BASE_URL và "
+                             "cách đăng nhập; có thể máy chủ không cho gọi API.")
         if r.status_code in (401, 403):
             raise ParseError("Confluence từ chối truy cập. Kiểm tra token và quyền xem trang.")
         if r.status_code == 404:
             raise ParseError("Không tìm thấy trang Confluence, hoặc token không có quyền xem.")
         if r.status_code >= 400:
             raise ParseError(f"Confluence trả về lỗi {r.status_code}.")
-        return r.json()
+        try:
+            return r.json()
+        except ValueError as exc:
+            raise ParseError("Địa chỉ này không trả về dữ liệu của Confluence. Kiểm tra CONFLUENCE_BASE_URL, kể cả phần "
+                             "đường dẫn phía sau tên miền; bản trước 5.5 không có API này.") from exc
 
     def resolve(self, url: str) -> str:
         """URL trang -> id trang."""
@@ -64,12 +78,25 @@ class ConfluenceClient:
             raise ParseError(f"Link phải thuộc {self.base}.")
         if m := re.search(r"/pages/(?:edit-v2/)?(\d+)", parsed.path):
             return m.group(1)
-        if page_id := parse_qs(parsed.query).get("pageId"):
+        query = parse_qs(parsed.query)
+        if page_id := query.get("pageId"):
             return page_id[0]
-        if not self.cloud and (m := re.search(r"/display/([^/]+)/([^/]+)", parsed.path)):
-            found = self._get("/rest/api/content", spaceKey=unquote_plus(m[1]), title=unquote_plus(m[2]))
-            if found.get("results"):
-                return found["results"][0]["id"]
+        if not self.cloud:
+            if m := re.search(r"/x/([\w-]+)/?$", parsed.path):  # link rút gọn ở nút Share
+                code = m[1].replace("-", "/").replace("_", "+")
+                return str(int.from_bytes(base64.b64decode(code.ljust(11, "A") + "="), "little"))
+            if m := re.search(r"/display/([^/]+)/([^/]+)", parsed.path):
+                found = self._get("/rest/api/content", spaceKey=unquote_plus(m[1]), title=unquote_plus(m[2]))
+                if found.get("results"):
+                    return str(found["results"][0]["id"])
+                raise ParseError("Không tìm thấy trang này, hoặc tài khoản không có quyền xem.")
+            space = re.search(r"/(?:display|spaces)/([^/]+)(?:/overview)?/?$", parsed.path)
+            key = query.get("key", [""])[0] or (unquote_plus(space[1]) if space and "." not in space[1] else "")
+            if key:  # link của cả không gian: bắt đầu từ trang chủ
+                home = self._get(f"/rest/api/space/{quote(key, safe='~')}", expand="homepage").get("homepage")
+                if home:
+                    return str(home["id"])
+                raise ParseError("Không gian này không có trang chủ. Hãy dán link của trang cha.")
         raise ParseError("Không nhận ra link. Hãy mở trang Confluence và chép link đầy đủ có số id trang.")
 
     def page(self, page_id: str) -> ConfluencePage:
@@ -114,6 +141,9 @@ class ConfluenceClient:
             if not following:
                 return ids
             # Cloud trả về đường dẫn đã gồm /wiki; Server trả về đường dẫn sau context path.
+            context = urlparse(self.base).path
+            if not self.cloud and context and following.startswith(context + "/"):
+                following = following[len(context):]
             data = self._get(urljoin(self.base, following) if self.cloud else following)
 
     def tree(self, page_id: str, include_children: bool):
@@ -172,6 +202,33 @@ def _inline(soup: BeautifulSoup, find_page: Callable[[str, str], str | None]) ->
     soup.smooth()
 
 
+# Macro chỉ để trình bày hoặc điều hướng, không mang nội dung nghiệp vụ.
+DECORATIVE = {"toc", "toc-zone", "anchor", "children", "pagetree", "pagetreesearch", "livesearch", "recently-updated", "contributors",
+              "index", "space-details", "profile", "profile-picture", "change-history", "status", "jira"}
+
+
+def _macros(soup: BeautifulSoup) -> list[str]:
+    """Giữ chữ nằm trong tham số của macro; trả về tên các macro mà nội dung nằm ở nơi khác nên không đọc được."""
+    unread = []
+    for macro in soup.find_all(["ac:structured-macro", "ac:macro"]):
+        name = macro.get("ac:name", "")
+        values = {p.get("ac:name"): p.get_text() for p in macro.find_all("ac:parameter", recursive=False)}
+        if name == "status":
+            macro.replace_with(f" {values.get('title', '')} ")
+        elif name == "jira" and values.get("key"):
+            macro.replace_with(f" {values['key']} ")
+        elif name not in DECORATIVE and not macro.find(["ac:rich-text-body", "ac:plain-text-body"]):
+            unread.append(name)
+        elif name == "jira":
+            unread.append(name)
+    for number in soup.find_all(["ac:task-id", "ac:task-uuid"]):
+        number.decompose()
+    for state in soup.find_all("ac:task-status"):
+        state.replace_with("[x] " if state.get_text(strip=True) == "complete" else "[ ] ")
+    soup.smooth()
+    return unread
+
+
 def _table(rows: list[Tag], text_of: Callable[[Tag], str]) -> list[list[str]]:
     """Trải ô gộp ra mọi hàng và cột mà nó phủ, để mỗi hàng tự đủ nghĩa; gộp các hàng tiêu đề thành một."""
     def span(cell: Tag, name: str) -> int:
@@ -206,6 +263,9 @@ def parse_storage(page: ConfluencePage, find_page: Callable[[str, str], str | No
     images = len(soup.find_all(["ac:image"]))
     if images:
         warnings.append(f"Có {images} hình chưa được đọc; nội dung trong hình không vào wiki.")
+    if unread := _macros(soup):
+        names = ", ".join(sorted(set(filter(None, unread)))) or "không rõ tên"
+        warnings.append(f"Có {len(unread)} macro chưa được đọc ({names}); nội dung trong đó không vào wiki.")
     for junk in soup.find_all(["ac:parameter", "ac:image", "ri:attachment", "script", "style"]):
         junk.decompose()
     blocks: list[Block] = []

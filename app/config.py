@@ -35,7 +35,14 @@ class Settings:
     confluence_base_url: str
     confluence_email: str
     confluence_token: str
+    confluence_username: str  # chỉ dùng với Server đời cũ chưa có personal access token
+    confluence_password: str
     confluence_max_pages: int
+
+    @property
+    def confluence_ready(self) -> bool:
+        password = self.confluence_type == "server" and self.confluence_username and self.confluence_password
+        return bool(self.confluence_base_url and (self.confluence_token or password))
 
     @property
     def upload_dir(self) -> Path:
@@ -86,6 +93,8 @@ def load_settings() -> Settings:
         confluence_base_url=env("CONFLUENCE_BASE_URL").rstrip("/"),
         confluence_email=env("CONFLUENCE_EMAIL"),
         confluence_token=env("CONFLUENCE_TOKEN"),
+        confluence_username=env("CONFLUENCE_USERNAME"),
+        confluence_password=env("CONFLUENCE_PASSWORD"),
         confluence_max_pages=int(env("CONFLUENCE_MAX_PAGES", "200")),
     )
     settings.upload_dir.mkdir(parents=True, exist_ok=True)
