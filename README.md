@@ -73,7 +73,9 @@ python -m app.cli check    # kiểm tra lại mọi trang, không tốn token
 ## Confluence
 
 - **Cloud**: `CONFLUENCE_TYPE=cloud`, `CONFLUENCE_BASE_URL=https://ten-cong-ty.atlassian.net`, kèm email và API token.
-- **Server / Data Center**: `CONFLUENCE_TYPE=server`, URL gốc của Confluence, và personal access token.
+- **Server / Data Center**: `CONFLUENCE_TYPE=server`, URL gốc của Confluence (gồm cả phần đường dẫn nếu có, ví dụ `/confluence`), và personal access token. Bản trước 7.9 chưa có token thì để trống token, điền `CONFLUENCE_USERNAME` và `CONFLUENCE_PASSWORD`. Dán được link trang, link rút gọn `/x/...` và link không gian.
+- Nội dung macro lấy từ nơi khác (sơ đồ draw.io, trang nhúng, danh sách Jira) chưa đọc được; portal ghi tên macro vào cảnh báo của tài liệu.
+- Nhật ký ghi cả nội dung tài liệu. Với tài liệu thật, đặt `TRACE=off` để không ghi, hoặc `TRACE_PROMPTS=off` để chỉ không in ra terminal (vẫn còn trong `logs/`).
 
 Token này quyết định trang nào lấy được, và nội dung lấy về thì mọi người dùng portal đều đọc được. Nên dùng tài khoản chỉ xem được đúng các không gian cần thiết.
 
