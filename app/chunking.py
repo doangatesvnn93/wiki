@@ -20,16 +20,28 @@ class Chunk:
 
 
 def _cell(text: str) -> str:
-    return re.sub(r"\s*\n\s*", "; ", text).replace("|", "/")
+    return re.sub(r"\s*\n\s*", "; ", text).replace("|", r"\|")  # giữ nguyên "||" trong điều kiện
+
+
+def _split_row(cells: list[str], room: int) -> list[list[str]]:
+    """Hàng quá dài: cắt các ô dài theo ý, lặp lại các ô ngắn (số bước, tên bước) để mỗi phần vẫn tự đủ nghĩa."""
+    if sum(len(c) + 3 for c in cells) + 1 <= room:
+        return [cells]
+    short = [c if len(c) <= 200 else "" for c in cells]
+    size = max(room - sum(len(c) + 3 for c in short) - 1, 300)
+    return [short[:i] + [piece] + short[i + 1:] for i, cell in enumerate(cells) if len(cell) > 200
+            for piece in _text_parts(cell, size)] or [cells]
 
 
 def _table_parts(rows: list[list[str]]) -> list[str]:
     """Bảng markdown; bảng dài được tách và lặp lại dòng tiêu đề cột."""
     width = max(map(len, rows))
-    lines = ["| " + " | ".join(_cell(c) for c in r + [""] * (width - len(r))) + " |" for r in rows]
-    header = [lines[0], "|" + " --- |" * width]
+    cells = [[_cell(c) for c in r + [""] * (width - len(r))] for r in rows]
+    header = ["| " + " | ".join(cells[0]) + " |", "|" + " --- |" * width]
+    room = MAX_CHARS - sum(len(h) + 1 for h in header)
+    lines = ["| " + " | ".join(r) + " |" for row in cells[1:] for r in _split_row(row, room)]
     parts, current = [], []
-    for line in lines[1:]:
+    for line in lines:
         if current and sum(len(l) + 1 for l in header + current) + len(line) > MAX_CHARS:
             parts.append("\n".join(header + current))
             current = []
@@ -38,18 +50,18 @@ def _table_parts(rows: list[list[str]]) -> list[str]:
     return parts
 
 
-def _text_parts(text: str) -> list[str]:
+def _text_parts(text: str, limit: int = MAX_CHARS) -> list[str]:
     parts = [text]
     for sep in (r"\n", r"(?<=[.;!?])\s", r"\s"):  # ưu tiên cắt ở chỗ tự nhiên nhất
         result = []
         for part in parts:
-            if len(part) <= MAX_CHARS:
+            if len(part) <= limit:
                 result.append(part)
                 continue
             current = ""
             joiner = "\n" if sep == r"\n" else " "
             for piece in re.split(sep, part):
-                if current and len(current) + len(piece) + 1 > MAX_CHARS:
+                if current and len(current) + len(piece) + 1 > limit:
                     result.append(current)
                     current = piece
                 else:
@@ -65,9 +77,9 @@ def make_chunks(title: str, blocks: list[Block]) -> list[Chunk]:
     buffer: list[str] = []
     page: int | None = None
 
-    def flush():
+    def flush(caption: str = ""):
         if buffer:
-            heading = " > ".join([title] + [h for _, h in path])
+            heading = " > ".join([title] + [h for _, h in path] + ([caption] if caption else []))
             chunks.append(Chunk(heading, page, "\n\n".join(buffer)))
             buffer.clear()
 
@@ -78,11 +90,15 @@ def make_chunks(title: str, blocks: list[Block]) -> list[Chunk]:
                 path.pop()
             path.append((block.level, block.text))
             continue
+        if block.caption:
+            flush()
         for part in _table_parts(block.rows) if block.kind == "table" else _text_parts(block.text):
             if buffer and sum(len(b) + 2 for b in buffer) + len(part) > MAX_CHARS:
-                flush()
+                flush(block.caption)
             if not buffer:
                 page = block.page
             buffer.append(part)
+        if block.caption:
+            flush(block.caption)
     flush()
     return chunks

@@ -64,6 +64,7 @@ class Section:
         result = []
         for block in self.blocks:
             rows = [" | ".join(" ".join(c.split()) for c in r) for r in block.rows] if block.kind == "table" else block.text.split("\n")
+            rows = [block.caption] + rows if block.caption else rows
             result += [unicodedata.normalize("NFC", " ".join(r.split())) for r in rows if r.strip()]
         return result
 
@@ -317,6 +318,8 @@ def to_docx(title: str, blocks: list[Block]) -> bytes:
         if block.kind == "heading":
             d.add_heading(clean(block.text), min(block.level, 9))
         elif block.kind == "table":
+            if block.caption:
+                d.add_paragraph(clean(block.caption))
             table = d.add_table(rows=0, cols=max(map(len, block.rows)), style="Table Grid")
             for row in block.rows:
                 for cell, text in zip(table.add_row().cells, row):
