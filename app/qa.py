@@ -48,7 +48,7 @@ def heading_patterns(question: str) -> list[str]:
 LISTING_HINT = """
 
 (Liệt kê đủ từng mục theo thứ tự trong tài liệu, mỗi mục một dòng, kèm số của đúng tài liệu chứa mục đó. Nếu tài liệu có \
-phần hiện tại và phần điều chỉnh, nói rõ đang liệt kê phần nào, rồi nêu riêng các mục ghi "Thêm mới", "Điều chỉnh" hoặc "Bỏ".)"""
+phần hiện tại và phần điều chỉnh, nói rõ đang liệt kê phần nào, rồi nêu riêng các mục ghi "Thêm mới", "Điều chỉnh" hoặc "Bỏ"; mục ghi "Không đổi" thì không nêu lại.)"""
 
 
 class Queries(BaseModel):

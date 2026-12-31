@@ -148,6 +148,11 @@ class ClaudeLLM:
             yield Text("\n\n_(Câu trả lời bị cắt vì quá dài.)_")
 
 
+# Bị ngắt quá số lần này thì việc nền viết nốt, không thì hỏi dồn dập sẽ làm wiki không bao giờ dựng xong.
+MAX_INTERRUPTS = 5
+STEP = re.compile(r"\b\d+(?:\.\d+)+(?:\.[a-z]\b)?|\b\d+\.[a-z]\b")
+
+
 class Turns:
     """Ollama chạy từng lượt một, mà một lượt viết trang mất tới vài phút. Có người hỏi thì việc nền ngắt lượt đang chạy,
     nhường máy, rồi làm lại lượt đó từ đầu."""
@@ -248,12 +253,13 @@ class OllamaLLM:
 
     @staticmethod
     def _run(runnable, messages) -> dict:
-        while True:
+        for _ in range(MAX_INTERRUPTS):
             TURNS.wait()
             try:
                 return runnable.invoke(messages, {"callbacks": [YieldToQuestion()]})
             except Interrupted:
                 continue
+        return runnable.invoke(messages)
 
     def answer(self, system, history, sources, question, effort):
         documents = "\n\n".join(f"[{i}] {s.title}\n{s.text}" for i, s in enumerate(sources, 1))
@@ -301,17 +307,26 @@ def parse_markers(pieces: Iterable[str], sources: list[Source]) -> Iterator[Text
     yield from consume(final=True)
 
 
+def _words(text: str) -> set[str]:
+    """Số bước "4.4", "6.1.2", "4.4.b" là một từ: tách ra thì "4.4" khớp ngang với "4.1"."""
+    text = text.lower()
+    return set(fold(STEP.sub(" ", text)).split()) | {m.strip(".") for m in STEP.findall(text)}
+
+
 def _claim(text: str) -> dict[str, int]:
-    """Từ của ý vừa viết, kèm độ nặng. Con số nhận ra đúng dòng của bảng, nên nặng hơn chữ."""
-    said = [set(fold(part).split()) - {"trich", "dan", "nguon", "tai", "lieu", "theo", "xem"}
-            for part in re.split(r"(?<=[.!?])\s|\n", text.strip())]
+    """Từ của câu vừa viết ("4.4. Kiểm tra" là một câu), kèm độ nặng. Con số nhận ra đúng dòng của bảng, nên nặng hơn chữ."""
+    said = [_words(part) - {"trich", "dan", "nguon", "tai", "lieu", "theo", "xem"}
+            for part in re.split(r"(?<=[.!?])(?<!\d\.)(?<!\.[a-z]\.)\s|\n", text.strip())]
     # "(Trích dẫn tài liệu [1])" đứng riêng một dòng không nói gì: khi đó tính theo cả phần trả lời phía trên.
     words = said[-1] if len(said[-1]) > 1 or len(said) == 1 else set().union(*said)
     return {w: 3 if w[0].isdigit() else 1 for w in words}
 
 
 def _passages(text: str) -> list[str]:
-    return [p.strip() for p in re.split(r"(?<=[.!?;])\s+|\n+", text) if len(p.strip()) > 3] or [text]
+    parts = []
+    for line in text.splitlines():  # một hàng của bảng luôn giữ nguyên, kể cả khi có dấu chấm ở giữa
+        parts += [line] if line.lstrip().startswith("|") else re.split(r"(?<=[.!?;])\s+", line)
+    return [p.strip() for p in parts if len(p.strip()) > 3] or [text]
 
 
 def better_source(claim: str, sources: list[Source], cited: int) -> int:
@@ -322,7 +337,7 @@ def better_source(claim: str, sources: list[Source], cited: int) -> int:
 
     def support(text: str) -> float:
         def share(part: str) -> float:
-            return sum(weight[w] for w in weight.keys() & set(fold(part).split())) / sum(weight.values())
+            return sum(weight[w] for w in weight.keys() & _words(part)) / sum(weight.values())
         return 0.7 * max(map(share, _passages(text))) + 0.3 * share(text)
 
     scores = [support(s.text) for s in sources]
@@ -333,7 +348,7 @@ def better_source(claim: str, sources: list[Source], cited: int) -> int:
 def closest_passage(claim: str, text: str) -> str:
     """Câu hoặc dòng trong nguồn trùng nhiều chữ nhất với ý vừa viết. Claude tự trả về đoạn trích, Ollama thì không."""
     weight = _claim(claim)
-    return max(_passages(text), key=lambda p: sum(weight[w] for w in weight.keys() & set(fold(p).split())) / (5 + len(fold(p).split())))
+    return max(_passages(text), key=lambda p: sum(weight[w] for w in weight.keys() & _words(p)) / (5 + len(_words(p))))
 
 
 def create_llm(settings: Settings) -> LLM:

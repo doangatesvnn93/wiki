@@ -212,3 +212,16 @@ def test_background_work_stops_for_a_question_and_starts_over():
     thread.join(10)
     srv.shutdown()
     assert out[0].body == "xong" and len(calls) == 2
+
+
+def test_quote_keeps_the_whole_row_and_the_exact_step_number():
+    table = """| STT | Bước | Nơi xử lý |
+| --- | --- | --- |
+| 4 | 4.1. Kiểm tra hạn mức. Ghi kết quả | Hệ thống |
+| 9 | 4.4. Kiểm tra lần cuối. Ghi kết quả | Hệ thống |
+| 10 | 5.0. Xác định cấp duyệt | Hệ thống |
+| 11 | 6.0. Lấy danh sách cấp duyệt | Hệ thống |"""
+    assert closest_passage("- 4.4. Kiểm tra lần cuối", table).startswith("| 9 |")
+    assert closest_passage("11. 6.0. Lấy danh sách cấp duyệt", table) == "| 11 | 6.0. Lấy danh sách cấp duyệt | Hệ thống |"
+    other = Source("Bảng", "| 20 | 4.1.4. Kiểm tra lần cuối | Hệ thống |")
+    assert better_source("4.4. Kiểm tra lần cuối", [other, Source("Bảng", table)], 0) == 1
