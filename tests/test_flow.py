@@ -7,8 +7,11 @@ from fastapi.testclient import TestClient
 
 from app.config import load_settings
 from app.harness import Draft, Plan, PlannedPage, WikiBuilder
+from app.ingest import save_document
 from app.llm import LLMError, Truncated
-from app.search import Search, fuse
+from app.parsers import Block, Parsed
+from app.qa import LISTING, Assistant, heading_patterns
+from app.search import Search, fold, fuse
 from tests.conftest import auth
 from tests.fakes import DOAN, FakeEmbedder
 from tests.samples import make_docx, make_pdf
@@ -305,3 +308,39 @@ def test_cut_off_draft_is_written_again_in_halves(client, upload, llm, tmp_path)
     client.work()
     assert sizes[0] > 1 and sizes[-1] == 1
     assert client.get("/api/pages/mot-trang").json()["status"] == "published"
+
+
+def test_empty_portal_says_so_without_calling_the_model(client, llm):
+    events = ask(client, "các bước duyệt đơn là gì")
+    assert "chưa có tài liệu nào" in events[0]["text"] and not events[-1]["answered"] and not llm.calls
+
+
+def test_steps_and_numbered_sections_reach_the_model_whole_and_in_order(make_app, llm, tmp_path):
+    """Bảng quy trình bị cắt nhiều đoạn: hỏi các bước phải đưa đủ và đúng thứ tự; hỏi "4.4" phải có đúng mục 4.4."""
+    app = make_app(embedder=FakeEmbedder())
+    llm.max_chunks = 3
+    steps = [["STT", "Bước", "Mô tả"]] + [[str(i), f"Bước số {i} duyệt đơn", "hệ thống xử lý hồ sơ " * 25] for i in range(1, 19)]
+    blocks = [Block("heading", "Quy trình duyệt đơn", level=1), Block("table", rows=steps),
+              Block("table", rows=[["", ""], ["Từ chối", "Bỏ"]], caption="4.4 .Gọi khách"),
+              Block("table", rows=[["", ""], ["Từ chối", "Thêm mới"]], caption="4.4.b Phê duyệt"),
+              Block("table", rows=[["", ""], ["Từ chối", "Khác"]], caption="4.4.1 Tính lại")]
+    with TestClient(app, headers=auth()):
+        save_document(app.state.db, Parsed("BRD", blocks), source_type="confluence", source_ref="1", user="ba")
+        search = Search(app.state.db, FakeEmbedder())
+        search.index_missing()
+        assistant = Assistant(app.state.db, llm, search, load_settings())
+        _, refs = assistant.retrieve(["các bước hệ thống xử lý hồ sơ là gì"])
+        with app.state.db.connect() as con:
+            rows = con.execute("SELECT id, ord, heading FROM chunks ORDER BY ord").fetchall()
+        table = [r["id"] for r in rows if r["heading"] == "BRD > Quy trình duyệt đơn"]
+        assert len(table) > 3 and [i["id"] for i in refs if i["id"] in table] == table
+        _, refs = assistant.retrieve(["bước 4.4.b khác gì bước 4.4"])
+        headings = [i["heading"].split(" > ")[-1] for i in refs]
+        assert {"4.4 .Gọi khách", "4.4.b Phê duyệt"} <= set(headings) and len(refs) == 3
+
+
+def test_section_numbers_and_listing_questions_are_recognised():
+    assert len(heading_patterns("so sánh 4.4 và 4.4.b, 2.1.3?")) == 3
+    assert not heading_patterns("phí 1.500 đồng, 4,8% hay 5.5% hoặc 2.000.000")
+    assert all(LISTING.search(fold(q)) for q in ("các step trong UW process là gì ?", "Liệt kê điều kiện", "quy trình có mấy bước"))
+    assert not LISTING.search(fold("bước 4.4 làm gì"))
