@@ -202,6 +202,9 @@ def _inline(soup: BeautifulSoup, find_page: Callable[[str, str], str | None]) ->
     soup.smooth()
 
 
+BLOCK_TAGS = {"p", "ul", "ol", "pre", "blockquote", "table", "h1", "h2", "h3", "h4", "h5", "h6"}
+BLOCKS = list(BLOCK_TAGS)
+
 # Macro chỉ để trình bày hoặc điều hướng, không mang nội dung nghiệp vụ.
 DECORATIVE = {"toc", "toc-zone", "anchor", "children", "pagetree", "pagetreesearch", "livesearch", "recently-updated", "contributors",
               "index", "space-details", "profile", "profile-picture", "change-history", "status", "jira"}
@@ -229,6 +232,36 @@ def _macros(soup: BeautifulSoup) -> list[str]:
     return unread
 
 
+def _plain(text: str) -> str:
+    return "".join(c for c in text.lower() if c.isalnum())
+
+
+def _drop_copied_toc(soup: BeautifulSoup) -> int:
+    """Mục lục chép tay: danh sách mà dòng nào cũng là link tới đúng một tiêu đề của trang. Trả về số dòng đã bỏ."""
+    headings = {_plain(h.get_text()) for h in soup.find_all(re.compile(r"^h[1-6]$"))}
+    dropped = 0
+    for lst in soup.find_all(["ul", "ol"]):
+        if lst.decomposed or lst.find_parent(["ul", "ol", "td", "th"]):
+            continue
+        links = lst.find_all("a")
+        inside = _plain("".join(a.get_text() for a in links))
+        if len(links) >= 3 and inside == _plain(lst.get_text()) and all(
+                "#" in a.get("href", "") and _plain(a.get_text()) in headings for a in links):
+            dropped += len(links)
+            lst.decompose()
+    return dropped
+
+
+def _untitled(rows: list[Tag]) -> bool:
+    """Hàng đầu trống mà hàng kế không phải tiêu đề: tên cột đã mất, không được lấy dữ liệu thay vào."""
+    filled = [r for r in rows if r.get_text(strip=True)]
+    if not filled or filled[0] is rows[0]:
+        return False
+    cells = [c for c in filled[0].find_all(["td", "th"], recursive=False) if c.get_text(strip=True)]
+    return len(filled[0].find_all(["td", "th"], recursive=False)) > 1 and not all(
+        c.name == "th" or _plain("".join(b.get_text() for b in c.find_all(["strong", "b"]))) == _plain(c.get_text()) for c in cells)
+
+
 def _table(rows: list[Tag], text_of: Callable[[Tag], str]) -> list[list[str]]:
     """Trải ô gộp ra mọi hàng và cột mà nó phủ, để mỗi hàng tự đủ nghĩa; gộp các hàng tiêu đề thành một."""
     def span(cell: Tag, name: str) -> int:
@@ -253,25 +286,88 @@ def _table(rows: list[Tag], text_of: Callable[[Tag], str]) -> list[list[str]]:
         width = max(map(len, table[:header]))
         columns = [[row[k] for row in table[:header] if k < len(row) and row[k]] for k in range(width)]
         table[:header] = [[" - ".join(dict.fromkeys(column)) for column in columns]]
-    return [row for row in table if any(row)]
+    keep = [row for row in table if any(row)]
+    return [[""] * max(map(len, keep))] + keep if _untitled(rows) else keep
 
 
 def parse_storage(page: ConfluencePage, find_page: Callable[[str, str], str | None] = lambda title, space: None) -> Parsed:
     soup = BeautifulSoup(page.storage, "html.parser")
-    _inline(soup, find_page)
     warnings = []
-    images = len(soup.find_all(["ac:image"]))
-    if images:
-        warnings.append(f"Có {images} hình chưa được đọc; nội dung trong hình không vào wiki.")
+    if lines := _drop_copied_toc(soup):
+        warnings.append(f"Đã bỏ mục lục chép tay ({lines} dòng) vì trùng với tiêu đề của trang.")
+    _inline(soup, find_page)
+    if images := soup.find_all("ac:image"):
+        above = [i.find_previous(re.compile(r"^h[1-6]$")) for i in images]
+        places = ", ".join(dict.fromkeys(f"“{' '.join(h.get_text().split())}”" for h in above if h))
+        warnings.append(f"Có {len(images)} hình chưa được đọc; nội dung trong hình không vào wiki."
+                        + (f" Hình nằm ở mục {places}." if places else ""))
     if unread := _macros(soup):
         names = ", ".join(sorted(set(filter(None, unread)))) or "không rõ tên"
         warnings.append(f"Có {len(unread)} macro chưa được đọc ({names}); nội dung trong đó không vào wiki.")
     for junk in soup.find_all(["ac:parameter", "ac:image", "ri:attachment", "script", "style"]):
         junk.decompose()
     blocks: list[Block] = []
+    untitled: list[str] = []
+    chapter = 0  # cấp của tiêu đề đánh số La Mã đầu tiên
 
     def text_of(node) -> str:
         return " ".join(node.get_text(" ").split())
+
+    def cell_text(cell) -> str:
+        """Ô có danh sách hoặc nhiều đoạn thì mỗi ý một dòng, để không dính thành một câu."""
+        lines: list[str] = []
+
+        def visit(node):
+            inline = ""
+            for child in node.children:
+                if isinstance(child, NavigableString):
+                    inline += str(child)
+                elif child.name in BLOCK_TAGS or child.find(BLOCKS):
+                    lines.append(inline)
+                    inline = ""
+                    if child.name in ("ul", "ol"):
+                        lines.extend(re.sub(r"^((?:  )*)- ", lambda m: "◦ " if m[1] else "• ", line) for line in items(child, 0))
+                    elif child.name not in BLOCK_TAGS or child.find(BLOCKS):
+                        visit(child)
+                    else:
+                        lines.append(text_of(child))
+                else:
+                    inline += " " + child.get_text(" ")
+            lines.append(inline)
+
+        if not cell.find(BLOCKS):
+            return text_of(cell)
+        visit(cell)
+        return "\n".join(filter(None, (" ".join(line.split()) for line in lines)))
+
+    def add_table(table: Tag, parent: str = ""):
+        """Bảng nằm trong ô được tách ra ngay sau bảng ngoài và mang tên hàng chứa nó."""
+        rows = [tr for tr in table.find_all("tr") if tr.find_parent("table") is table]
+        cells = [c for tr in rows for c in tr.find_all(["td", "th"], recursive=False)]
+        if len(cells) == 1 and cells[0].find("table"):  # bảng một ô chỉ là khung bao
+            walk(cells[0])
+            return
+        inner = []
+        for tr in rows:
+            row = tr.find_all(["td", "th"], recursive=False)
+            for cell in row:
+                nested = [t for t in cell.find_all("table") if t.find_parent("table") is table]
+                if not nested:
+                    continue
+                labels = [t for c in row if not c.find("table") and (t := text_of(c))]
+                named = [t for t in labels if re.search(r"[^\W\d_]{2}", t)] or labels
+                name = " > ".join(filter(None, [parent, named[0][:120] if named else "Bảng trong ô"]))
+                for t in nested:
+                    inner.append((name, t))
+                    t.replace_with(f"(xem bảng của “{named[0][:120]}”)" if named else "(xem bảng ở dưới)")
+        data = _table(rows, cell_text)
+        if data:
+            if not any(data[0]):
+                section = next((b.text for b in reversed(blocks) if b.kind == "heading"), "")
+                untitled.append(parent or section or "đầu trang")
+            blocks.append(Block("table", rows=data, caption=parent))
+        for name, t in inner:
+            add_table(t, name)
 
     def add_text(text: str):
         if text:
@@ -287,18 +383,20 @@ def parse_storage(page: ConfluencePage, find_page: Callable[[str, str], str | No
         return out
 
     def walk(node):
+        nonlocal chapter
         for child in list(node.children):
             if isinstance(child, NavigableString):
                 add_text(" ".join(str(child).split()))
             elif re.fullmatch(r"h[1-6]", child.name):
-                if text_of(child):
-                    blocks.append(Block("heading", text_of(child), level=int(child.name[1])))
+                if text := text_of(child):
+                    level = int(child.name[1])
+                    if re.match(r"[IVX]+\.\s*\S", text):  # phần I, II, III luôn ngang cấp dù trang đặt nhầm cỡ chữ
+                        chapter = level = min(chapter or level, level)
+                    blocks.append(Block("heading", text, level=level))
             elif child.name in ("ul", "ol"):
                 add_text("\n".join(items(child, 0)))
             elif child.name == "table":
-                rows = _table([tr for tr in child.find_all("tr") if tr.find_parent("table") is child], text_of)
-                if rows:
-                    blocks.append(Block("table", rows=rows))
+                add_table(child)
             elif child.name in ("p", "pre", "blockquote", "ac:plain-text-body"):
                 add_text(text_of(child))
             elif child.find(["p", "table", "ul", "ol", "pre", re.compile(r"h[1-6]"), "ac:plain-text-body"]):
@@ -307,4 +405,7 @@ def parse_storage(page: ConfluencePage, find_page: Callable[[str, str], str | No
                 add_text(text_of(child))
 
     walk(soup)
+    if untitled:
+        names = ", ".join(f"“{n}”" for n in dict.fromkeys(untitled))
+        warnings.append(f"Có {len(untitled)} bảng bị trống hàng tên cột, ở {names}. Hãy điền lại trên Confluence rồi lấy lại trang.")
     return Parsed(page.title, blocks, warnings)

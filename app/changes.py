@@ -440,4 +440,4 @@ def _edit_table(block: Block, here: list[Place], written: dict, inserted: dict) 
                 gone.add(p.row)  # bỏ một bước trong bảng là bỏ cả hàng
     rows = [r for i, r in enumerate(rows) if i not in gone]
     after = [Block("text", l) for p in here for l in inserted.get(p.index, [])]
-    return ([Block("table", rows=rows)] if rows else []) + after
+    return ([replace(block, rows=rows, page=None)] if rows else []) + after

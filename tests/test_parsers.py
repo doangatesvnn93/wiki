@@ -197,3 +197,49 @@ def test_confluence_macros_keep_text_or_are_reported():
     parsed = parse_storage(ConfluencePage("1", "T", "", html))
     assert [b.text for b in parsed.blocks] == ["Trạng thái: Đã duyệt", "Xem trang A (trang “A”)", "[x] Gửi hồ sơ"]
     assert parsed.warnings == ["Có 1 macro chưa được đọc (drawio); nội dung trong đó không vào wiki."]
+
+
+# Hư cấu, cùng cấu trúc với BRD thật: mục lục chép tay, tên cột bị mất, bảng quyết định nằm trong ô, phần III đặt nhầm cỡ chữ.
+BRD_LIKE = """<ul><li><p><a href="https://x/y#I.CHUNG">I. CHUNG</a></p><ul><li><a href="https://x/y#1.Luong">1. Luồng</a></li></ul></li>
+<li><a href="https://x/y#III.UUTIEN">III. ƯU TIÊN</a></li></ul>
+<h1>I. CHUNG</h1><table><tbody><tr><td><p/></td><td><p/></td></tr><tr><td><p>v1.0</p></td><td><p>Khởi tạo</p></td></tr></tbody></table>
+<h2>1.Luồng</h2><ac:image><ri:attachment ri:filename="a.png"/></ac:image><table><tbody>
+<tr><td><p><strong>STT</strong></p></td><td><p><strong>Bước</strong></p></td><td><p><strong>Mô tả</strong></p></td></tr>
+<tr><td><p>1</p></td><td><p>1.1 Nhận đơn</p></td><td><p>Hệ thống <em>tự động</em> nhận</p><ul><li><p>Từ app</p><ul><li>Có OTP</li></ul></li></ul><p>+ Từ web</p></td></tr>
+<tr><td><p>2</p></td><td><p>2.1 Duyệt đơn</p></td><td><ul><li><p>Kết quả:</p></li></ul>
+<table><tbody><tr><td><p/></td><td><p/></td><td><p/></td></tr><tr><td><p>1</p></td><td><p>Duyệt</p></td><td><p>Bỏ</p></td></tr>
+<tr><td><p>2</p></td><td><p>Trả lại</p></td><td><p>Không đổi</p></td></tr></tbody></table><ul><li><p>Ghi nhật ký</p></li></ul></td></tr></tbody></table>
+<p>Ghi chú chung.</p><h3>III. ƯU TIÊN</h3><p>Cao</p>"""
+
+
+def test_confluence_nested_and_untitled_tables():
+    parsed = parse_storage(ConfluencePage("1", "T", "", BRD_LIKE))
+    history, steps, decisions = [b for b in parsed.blocks if b.kind == "table"]
+    assert history.rows == [["", ""], ["v1.0", "Khởi tạo"]]
+    assert steps.rows[1][2] == "Hệ thống tự động nhận\n• Từ app\n◦ Có OTP\n+ Từ web"
+    assert steps.rows[2][2] == "• Kết quả:\n(xem bảng của “2.1 Duyệt đơn”)\n• Ghi nhật ký"
+    assert decisions.caption == "2.1 Duyệt đơn" and decisions.rows[1:] == [["1", "Duyệt", "Bỏ"], ["2", "Trả lại", "Không đổi"]]
+    chunks = make_chunks("T", parsed.blocks)
+    assert [c.heading for c in chunks] == ["T > I. CHUNG", "T > I. CHUNG > 1.Luồng", "T > I. CHUNG > 1.Luồng > 2.1 Duyệt đơn",
+                                           "T > I. CHUNG > 1.Luồng", "T > III. ƯU TIÊN"]
+    assert "| 1 | Duyệt | Bỏ |\n| 2 | Trả lại | Không đổi |" in chunks[2].text
+    assert parsed.warnings == [
+        "Đã bỏ mục lục chép tay (3 dòng) vì trùng với tiêu đề của trang.",
+        "Có 1 hình chưa được đọc; nội dung trong hình không vào wiki. Hình nằm ở mục “1.Luồng”.",
+        "Có 2 bảng bị trống hàng tên cột, ở “I. CHUNG”, “2.1 Duyệt đơn”. Hãy điền lại trên Confluence rồi lấy lại trang."]
+
+
+def test_confluence_lists_that_are_not_a_table_of_contents_stay():
+    lists = """<h1>A</h1><h1>B</h1><h1>C</h1><ul><li><a href="#A">A</a></li><li><a href="#B">B</a></li><li><a href="#C">C</a> bắt buộc</li></ul>
+    <ul><li>A</li><li>B</li><li>C</li></ul>"""
+    assert len([b for b in storage_blocks(lists) if b.kind == "text"]) == 2
+    framed = "<table><tr><td><table><tr><td><p/></td><td/></tr><tr><td><b>Mã</b></td><td><b>Phí</b></td></tr><tr><td>A</td><td>5</td></tr></table></td></tr></table>"
+    assert [(b.caption, b.rows) for b in storage_blocks(framed)] == [("", [["Mã", "Phí"], ["A", "5"]])]
+
+
+def test_long_row_is_split_without_losing_its_step():
+    words = [f"ý{i} của bước." for i in range(400)]
+    chunks = make_chunks("T", [Block("table", rows=[["STT", "Bước", "Mô tả"], ["9", "Duyệt", "\n".join(words)], ["10", "Xong", "x"]])])
+    assert len(chunks) > 2 and all(len(c.text) <= MAX_CHARS + 10 for c in chunks)
+    assert all("| 9 | Duyệt | " in c.text for c in chunks[:-1])
+    assert all(sum(f"{w}" in c.text for c in chunks) >= 1 for w in words)
