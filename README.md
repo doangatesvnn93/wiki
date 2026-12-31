@@ -100,7 +100,7 @@ Wiki, câu hỏi và tài khoản nằm trong PostgreSQL (volume `db-data`), fil
 
 - PDF scan và chữ trong hình, sơ đồ chưa được đọc; hệ thống báo rõ khi gặp.
 - Hai file khác nhau nhưng trùng tên được coi là hai bản của cùng một tài liệu.
-- Link trong Confluence giữ được địa chỉ; link trong DOCX và PDF chỉ còn phần chữ. Ô gộp được trải ra với Confluence, chưa làm với DOCX.
+- Link trong Confluence giữ được địa chỉ; link trong DOCX và PDF chỉ còn phần chữ. Ô gộp được trải ra và bảng nằm trong ô được tách riêng với Confluence, chưa làm với DOCX.
 - Trang con nằm trong thư mục (folder) của Confluence Cloud chưa được lấy; hãy dán link từng trang.
 
 ## Kiểm thử
