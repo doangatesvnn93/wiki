@@ -8,7 +8,7 @@ from .config import Settings
 from .db import Database
 from .harness import WikiBuilder
 from .ingest import save_document
-from .llm import LLM, LLMError
+from .llm import LLM, TURNS, LLMError
 from .parsers import ParseError
 from .parsers.confluence import ConfluenceClient, parse_storage
 from .search import Search
@@ -70,7 +70,7 @@ class Worker:
                 con.execute("UPDATE jobs SET log = log || %s WHERE id=%s", (line + "\n", job["id"]))
 
         status = "done"
-        with self.tracer.record("job", JOB_NAMES[job["kind"]], job["created_by"]):
+        with TURNS.background(), self.tracer.record("job", JOB_NAMES[job["kind"]], job["created_by"]):
             try:
                 if job["kind"] == "build":
                     report = WikiBuilder(self.db, self.llm, self.search, self.settings, log).build()

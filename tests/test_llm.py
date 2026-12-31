@@ -1,12 +1,13 @@
 """Chạy LangChain và SDK thật với một máy chủ giả, để bắt lỗi tham số và cách đọc luồng sự kiện."""
 import json
 import threading
-from http.server import BaseHTTPRequestHandler, HTTPServer
+import time
+from http.server import BaseHTTPRequestHandler, HTTPServer, ThreadingHTTPServer
 
 import pytest
 
 from app.harness import Draft
-from app.llm import Citation, ClaudeLLM, LLMError, OllamaLLM, Source, Text, Truncated, closest_passage, parse_markers
+from app.llm import TURNS, Citation, ClaudeLLM, LLMError, OllamaLLM, Source, Text, Truncated, better_source, closest_passage, parse_markers
 
 
 def sse(blocks, stop="end_turn"):
@@ -152,3 +153,62 @@ def test_cut_off_output_is_not_accepted(qwen):
     qwen.replies = [sse([('{"body": "Một nửa', None)], "max_tokens")]
     with pytest.raises(Truncated):
         qwen.llm.structured("s", "p", Draft, "low")
+
+
+def test_bare_source_line_quotes_what_the_answer_said():
+    source = "| 14 | Tính lại lãi | • Áp dụng cho kênh trực tiếp; • Cập nhật lịch trả nợ theo lãi mới |\n| 15 | Kiểm tra | • Người duyệt sửa (nếu có) |"
+    answer = "Bước 14:\n• Áp dụng cho kênh trực tiếp;\n• Cập nhật lịch trả nợ theo lãi mới.\n(Trích dẫn tài liệu"
+    assert "Người duyệt" not in closest_passage(answer, source) and "nếu có" not in closest_passage(answer, source)
+
+
+def test_wrong_number_is_moved_to_the_source_that_says_it():
+    """Qwen ghi [1] cho cả 21 bước dù bảng nằm ở bốn tài liệu."""
+    sources = [Source("Phạm vi", "Áp dụng cho quy trình duyệt"), Source("Bảng", "| 1 | Kiểm tra trùng | Hệ thống |\n| 2 | Lấy thông tin | Hệ thống |"),
+               Source("Bảng", "| 12 | Xác định cấp duyệt | Hệ thống |"), Source("Bảng mới", "| 1 | Kiểm tra trùng | Không đổi |")]
+    assert better_source("1. Kiểm tra trùng", sources, 0) == 1 and better_source("12. Xác định cấp duyệt", sources, 1) == 2
+    assert better_source("1. Kiểm tra trùng", sources, 3) == 3  # số model ghi đúng thì giữ
+    assert better_source("Câu tóm lại không khớp nguồn nào", sources, 2) == 2
+
+
+def test_background_work_stops_for_a_question_and_starts_over():
+    """Ngắt phải đóng được kết nối tới Ollama, không thì model vẫn viết tiếp và câu hỏi vẫn phải chờ."""
+    calls, first_closed, writing = [], threading.Event(), threading.Event()
+
+    class Ollama(BaseHTTPRequestHandler):
+        def do_POST(self):
+            self.rfile.read(int(self.headers["Content-Length"]))
+            calls.append(self.path)
+            self.send_response(200)
+            self.end_headers()
+            if len(calls) > 1:
+                self.wfile.write(ndjson('{"body": ', '"xong"}'))
+                return
+            try:
+                for _ in range(1000):
+                    self.wfile.write(ndjson("chữ ").splitlines()[0] + b"\n")
+                    writing.set()
+                    time.sleep(0.01)
+            except OSError:
+                first_closed.set()
+
+        def log_message(self, *args):
+            pass
+
+    srv, out = ThreadingHTTPServer(("127.0.0.1", 0), Ollama), []
+    threading.Thread(target=srv.serve_forever, daemon=True).start()
+
+    def work():
+        with TURNS.background():
+            out.append(OllamaLLM("q", f"http://127.0.0.1:{srv.server_port}", 8192).structured("s", "p", Draft, "low"))
+
+    thread = threading.Thread(target=work, daemon=True)
+    thread.start()
+    assert writing.wait(10)
+    with TURNS.question():
+        assert not TURNS.must_yield()  # chính câu hỏi thì không phải nhường
+        assert first_closed.wait(5)
+        thread.join(0.3)
+        assert thread.is_alive() and len(calls) == 1  # việc nền đứng chờ tới khi trả lời xong
+    thread.join(10)
+    srv.shutdown()
+    assert out[0].body == "xong" and len(calls) == 2

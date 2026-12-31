@@ -10,7 +10,7 @@ from pydantic import BaseModel, ConfigDict
 
 from .config import Settings
 from .db import Database
-from .llm import LLM, Citation, LLMError, Source, Text
+from .llm import LLM, TURNS, Citation, LLMError, Source, Text
 from .search import Search, fold
 from .trace import node
 from .verify import CITE, LINK
@@ -43,6 +43,12 @@ def heading_patterns(question: str) -> list[str]:
     found = {(m[1], (m[2] or "").lower()) for m in NUMBER.finditer(question)}
     return [r"> *(bước |step |mục )?" + number.replace(".", r"\.")
             + (rf"\.?{letter}\M" if letter else r"(?!\.?[0-9])(?!\.?[a-z]\M)") + "[^>]*$" for number, letter in sorted(found)]
+
+
+LISTING_HINT = """
+
+(Liệt kê đủ từng mục theo thứ tự trong tài liệu, mỗi mục một dòng, kèm số của đúng tài liệu chứa mục đó. Nếu tài liệu có \
+phần hiện tại và phần điều chỉnh, nói rõ đang liệt kê phần nào, rồi nêu riêng các mục ghi "Thêm mới", "Điều chỉnh" hoặc "Bỏ".)"""
 
 
 class Queries(BaseModel):
@@ -111,7 +117,8 @@ class Assistant:
                 key = (rows[i]["document_id"], rows[i]["heading"])
                 groups[key] = groups.get(key, 0) + 1
             for (document, heading), count in groups.items():
-                if count > 1:  # hỏi cả danh sách mà chỉ đưa vài phần của bảng thì câu trả lời sẽ thiếu
+                # Hỏi cả danh sách mà chỉ đưa vài phần của bảng thì câu trả lời sẽ thiếu.
+                if count > 1 or document == rows[chosen[0]]["document_id"]:
                     rest = con.execute("""SELECT c.*, d.title FROM chunks c JOIN documents d ON d.id=c.document_id
                                           WHERE c.document_id=%s AND c.heading=%s ORDER BY c.ord LIMIT %s""",
                                        (document, heading, limit * 2)).fetchall()
@@ -174,7 +181,8 @@ class Assistant:
     def _answer(self, state: AskState) -> dict:
         write, refs = get_stream_writer(), state["refs"]
         numbers: dict[int, int] = {}  # document_index -> số hiển thị
-        for event in self.llm.answer(ANSWER_SYSTEM, state["history"], state["sources"], state["question"],
+        question = state["question"] + (LISTING_HINT if LISTING.search(fold(state["question"])) else "")
+        for event in self.llm.answer(ANSWER_SYSTEM, state["history"], state["sources"], question,
                                      self.settings.answer_effort):
             if isinstance(event, Text):
                 write({"type": "text", "text": event.text})
@@ -187,13 +195,14 @@ class Assistant:
         """Sinh sự kiện cho giao diện: text, cite, done, error."""
         answer, citations = "", []
         try:
-            for event in self.graph.stream({"question": question, "history": self._history(conversation, user_id)},
-                                           stream_mode="custom"):
-                if event["type"] == "text":
-                    answer += event["text"]
-                else:
-                    citations.append({k: v for k, v in event.items() if k != "type"})
-                yield event
+            with TURNS.question():
+                for event in self.graph.stream({"question": question, "history": self._history(conversation, user_id)},
+                                               stream_mode="custom"):
+                    if event["type"] == "text":
+                        answer += event["text"]
+                    else:
+                        citations.append({k: v for k, v in event.items() if k != "type"})
+                    yield event
         except LLMError as exc:
             yield {"type": "error", "message": str(exc)}
             return

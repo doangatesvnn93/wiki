@@ -4,7 +4,10 @@ Chọn nhà cung cấp bằng LLM_PROVIDER: "ollama" (chạy trên máy) hoặc 
 """
 import os
 import re
+import threading
 from collections.abc import Iterable, Iterator
+from contextlib import contextmanager
+from contextvars import ContextVar
 from dataclasses import dataclass
 from typing import Protocol, TypeVar
 
@@ -13,6 +16,7 @@ import httpx
 import ollama
 import pydantic
 from langchain_anthropic import ChatAnthropic
+from langchain_core.callbacks import BaseCallbackHandler
 from langchain_core.messages import AIMessage, HumanMessage, SystemMessage
 from langchain_ollama import ChatOllama
 
@@ -144,10 +148,63 @@ class ClaudeLLM:
             yield Text("\n\n_(Câu trả lời bị cắt vì quá dài.)_")
 
 
+class Turns:
+    """Ollama chạy từng lượt một, mà một lượt viết trang mất tới vài phút. Có người hỏi thì việc nền ngắt lượt đang chạy,
+    nhường máy, rồi làm lại lượt đó từ đầu."""
+
+    def __init__(self):
+        self._free = threading.Condition()
+        self._asking = 0
+        self._background = ContextVar("background", default=False)
+
+    @contextmanager
+    def question(self) -> Iterator[None]:
+        with self._free:
+            self._asking += 1
+        try:
+            yield
+        finally:
+            with self._free:
+                self._asking -= 1
+                self._free.notify_all()
+
+    @contextmanager
+    def background(self) -> Iterator[None]:
+        token = self._background.set(True)
+        try:
+            yield
+        finally:
+            self._background.reset(token)
+
+    def must_yield(self) -> bool:
+        return self._background.get() and self._asking > 0
+
+    def wait(self) -> None:
+        if self._background.get():
+            with self._free:
+                self._free.wait_for(lambda: not self._asking)
+
+
+TURNS = Turns()
+
+
+class Interrupted(Exception):
+    """Lượt của việc nền bị ngắt để nhường câu hỏi."""
+
+
+class YieldToQuestion(BaseCallbackHandler):
+    raise_error = True  # mặc định LangChain nuốt lỗi trong callback; ném ra được thì kết nối đóng và Ollama dừng ngay
+
+    def on_llm_new_token(self, token, **kwargs) -> None:
+        if TURNS.must_yield():
+            raise Interrupted("Nhường máy cho câu hỏi")
+
+
 OLLAMA_CITE_RULE = """
 
 Mỗi tài liệu có một số thứ tự. Sau mỗi ý, ghi số của tài liệu chứa ý đó trong ngoặc vuông, ví dụ: Duyệt trong 2 ngày \
-[3]. Chỉ dùng số có trong danh sách tài liệu. Không tự lập mục lục nguồn ở cuối."""
+[3]. Chỉ dùng số có trong danh sách tài liệu. Không tự lập mục lục nguồn ở cuối, không viết \
+"trích dẫn tài liệu"."""
 
 
 class OllamaLLM:
@@ -179,7 +236,7 @@ class OllamaLLM:
         runnable = self._chat().with_structured_output(schema, method="json_schema", include_raw=True)
         for _ in range(2):
             try:
-                result = runnable.invoke([SystemMessage(system), HumanMessage(prompt)])
+                result = self._run(runnable, [SystemMessage(system), HumanMessage(prompt)])
             except (ollama.ResponseError, httpx.HTTPError, ConnectionError) as exc:
                 raise self._readable(exc) from exc
             # JSON bị cắt giữa chừng vẫn được LangChain đọc thành kết quả "hợp lệ", nên phải xem lý do dừng trước.
@@ -188,6 +245,15 @@ class OllamaLLM:
             if result["parsed"] is not None:
                 return result["parsed"]
         raise LLMError(f"{self.model} không trả về kết quả đúng cấu trúc.")
+
+    @staticmethod
+    def _run(runnable, messages) -> dict:
+        while True:
+            TURNS.wait()
+            try:
+                return runnable.invoke(messages, {"callbacks": [YieldToQuestion()]})
+            except Interrupted:
+                continue
 
     def answer(self, system, history, sources, question, effort):
         documents = "\n\n".join(f"[{i}] {s.title}\n{s.text}" for i, s in enumerate(sources, 1))
@@ -220,9 +286,11 @@ def parse_markers(pieces: Iterable[str], sources: list[Source]) -> Iterator[Text
         while match := MARKER.search(pending):
             yield from release(pending[:match.start()])
             pending = pending[match.end():]
-            for number in map(int, match[1].split(",")):
+            cited = [int(n) for n in match[1].split(",")]
+            for number in cited:
                 if 1 <= number <= len(sources):
-                    yield Citation(number - 1, closest_passage(sentence, sources[number - 1].text))
+                    index = better_source(sentence, sources, number - 1) if len(cited) == 1 else number - 1
+                    yield Citation(index, closest_passage(sentence, sources[index].text))
         cut = len(pending) if final else PARTIAL.search(pending).start()
         yield from release(pending[:cut])
         pending = pending[cut:]
@@ -233,14 +301,39 @@ def parse_markers(pieces: Iterable[str], sources: list[Source]) -> Iterator[Text
     yield from consume(final=True)
 
 
+def _claim(text: str) -> dict[str, int]:
+    """Từ của ý vừa viết, kèm độ nặng. Con số nhận ra đúng dòng của bảng, nên nặng hơn chữ."""
+    said = [set(fold(part).split()) - {"trich", "dan", "nguon", "tai", "lieu", "theo", "xem"}
+            for part in re.split(r"(?<=[.!?])\s|\n", text.strip())]
+    # "(Trích dẫn tài liệu [1])" đứng riêng một dòng không nói gì: khi đó tính theo cả phần trả lời phía trên.
+    words = said[-1] if len(said[-1]) > 1 or len(said) == 1 else set().union(*said)
+    return {w: 3 if w[0].isdigit() else 1 for w in words}
+
+
+def _passages(text: str) -> list[str]:
+    return [p.strip() for p in re.split(r"(?<=[.!?;])\s+|\n+", text) if len(p.strip()) > 3] or [text]
+
+
+def better_source(claim: str, sources: list[Source], cited: int) -> int:
+    """Model nhỏ hay ghi một số cho cả danh sách. Nếu có nguồn chứa ý vừa viết rõ hơn hẳn thì dẫn về nguồn đó."""
+    weight = _claim(claim)
+    if not weight:
+        return cited
+
+    def support(text: str) -> float:
+        def share(part: str) -> float:
+            return sum(weight[w] for w in weight.keys() & set(fold(part).split())) / sum(weight.values())
+        return 0.7 * max(map(share, _passages(text))) + 0.3 * share(text)
+
+    scores = [support(s.text) for s in sources]
+    best = max(scores)
+    return cited if best < 0.5 or scores[cited] >= best - 0.12 else scores.index(best)
+
+
 def closest_passage(claim: str, text: str) -> str:
     """Câu hoặc dòng trong nguồn trùng nhiều chữ nhất với ý vừa viết. Claude tự trả về đoạn trích, Ollama thì không."""
-    claim = re.split(r"(?<=[.!?])\s|\n", claim.strip())[-1]
-    words = set(fold(claim).split())
-    # Con số nhận ra đúng dòng của bảng, nên nặng hơn chữ: dòng tiêu đề cột thường trùng nhiều chữ hơn.
-    weight = {w: 3 if w[0].isdigit() else 1 for w in words}
-    parts = [p.strip() for p in re.split(r"(?<=[.!?;])\s+|\n+", text) if len(p.strip()) > 3] or [text]
-    return max(parts, key=lambda p: sum(weight[w] for w in words & set(fold(p).split())) / (5 + len(fold(p).split())))
+    weight = _claim(claim)
+    return max(_passages(text), key=lambda p: sum(weight[w] for w in weight.keys() & set(fold(p).split())) / (5 + len(fold(p).split())))
 
 
 def create_llm(settings: Settings) -> LLM:
