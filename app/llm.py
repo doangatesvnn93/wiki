@@ -313,13 +313,33 @@ def _words(text: str) -> set[str]:
     return set(fold(STEP.sub(" ", text)).split()) | {m.strip(".") for m in STEP.findall(text)}
 
 
-def _claim(text: str) -> dict[str, int]:
-    """Từ của câu vừa viết ("4.4. Kiểm tra" là một câu), kèm độ nặng. Con số nhận ra đúng dòng của bảng, nên nặng hơn chữ."""
-    said = [_words(part) - {"trich", "dan", "nguon", "tai", "lieu", "theo", "xem"}
-            for part in re.split(r"(?<=[.!?])(?<!\d\.)(?<!\.[a-z]\.)\s|\n", text.strip())]
+def _name(text: str) -> str:
+    """Tên bước hay tên mục, bỏ dấu đầu dòng và số thứ tự của danh sách để so với ô trong bảng."""
+    return fold(re.sub(r"^[\s*-]*(?:\d+[.)]\s*(?!\d))?", "", text))
+
+
+@dataclass
+class Claim:
+    """Câu vừa viết trong câu trả lời, dùng để tìm chỗ nói điều đó trong nguồn."""
+    weight: dict[str, int]
+    name: str
+
+    def match(self, passage: str) -> float:
+        """Phần của ý có trong đoạn, thêm điểm khi ý chính là tên ghi trong một ô của bảng."""
+        found = sum(self.weight[w] for w in self.weight.keys() & _words(passage)) / (sum(self.weight.values()) or 1)
+        cells = passage.strip("| ").split("|") if passage.startswith("|") else []
+        return found + 0.2 * (len(self.name) > 3 and any(_name(cell) == self.name for cell in cells))
+
+
+def _claim(text: str) -> Claim:
+    # "4.4. Kiểm tra" là một câu, không cắt ở dấu chấm của số bước.
+    said = re.split(r"(?<=[.!?])(?<!\d\.)(?<!\.[a-z]\.)\s|\n", text.strip())
+    words = [_words(part) - {"trich", "dan", "nguon", "tai", "lieu", "theo", "xem"} for part in said]
     # "(Trích dẫn tài liệu [1])" đứng riêng một dòng không nói gì: khi đó tính theo cả phần trả lời phía trên.
-    words = said[-1] if len(said[-1]) > 1 or len(said) == 1 else set().union(*said)
-    return {w: 3 if w[0].isdigit() else 1 for w in words}
+    chosen = words[-1] if len(words[-1]) > 1 or len(said) == 1 else set().union(*words)
+    # Con số nhận ra đúng dòng của bảng nên nặng hơn chữ, trừ số thứ tự do model tự đánh.
+    marker = re.match(r"\s*(\d+)[.)]\s", said[-1])
+    return Claim({w: 3 if w[0].isdigit() and not (marker and w == marker[1]) else 1 for w in chosen}, _name(said[-1]))
 
 
 def _passages(text: str) -> list[str]:
@@ -329,26 +349,20 @@ def _passages(text: str) -> list[str]:
     return [p.strip() for p in parts if len(p.strip()) > 3] or [text]
 
 
-def better_source(claim: str, sources: list[Source], cited: int) -> int:
-    """Model nhỏ hay ghi một số cho cả danh sách. Nếu có nguồn chứa ý vừa viết rõ hơn hẳn thì dẫn về nguồn đó."""
-    weight = _claim(claim)
-    if not weight:
-        return cited
-
-    def support(text: str) -> float:
-        def share(part: str) -> float:
-            return sum(weight[w] for w in weight.keys() & _words(part)) / sum(weight.values())
-        return 0.7 * max(map(share, _passages(text))) + 0.3 * share(text)
-
-    scores = [support(s.text) for s in sources]
+def better_source(text: str, sources: list[Source], cited: int) -> int:
+    """Model nhỏ hay ghi một số cho cả danh sách. Chỉ đổi khi một nguồn khác có câu hoặc hàng chứa gần trọn ý vừa viết mà
+    nguồn được ghi thì không; trùng vài từ phổ biến không đủ để đổi."""
+    claim = _claim(text)
+    scores = [max(map(claim.match, _passages(s.text))) for s in sources]
     best = max(scores)
-    return cited if best < 0.5 or scores[cited] >= best - 0.12 else scores.index(best)
+    return cited if best < 0.8 or scores[cited] >= best - 0.12 else scores.index(best)
 
 
-def closest_passage(claim: str, text: str) -> str:
-    """Câu hoặc dòng trong nguồn trùng nhiều chữ nhất với ý vừa viết. Claude tự trả về đoạn trích, Ollama thì không."""
-    weight = _claim(claim)
-    return max(_passages(text), key=lambda p: sum(weight[w] for w in weight.keys() & _words(p)) / (5 + len(_words(p))))
+def closest_passage(text: str, source: str) -> str:
+    """Câu hoặc dòng trong nguồn chứa nhiều nhất ý vừa viết. Claude tự trả về đoạn trích, Ollama thì không."""
+    claim = _claim(text)
+    # Độ dài chỉ để phân định khi khớp gần bằng nhau: hàng dài vẫn phải thắng nếu chứa trọn ý.
+    return max(_passages(source), key=lambda p: claim.match(p) - 0.002 * len(_words(p)))
 
 
 def create_llm(settings: Settings) -> LLM:
