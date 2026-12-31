@@ -225,3 +225,20 @@ def test_quote_keeps_the_whole_row_and_the_exact_step_number():
     assert closest_passage("11. 6.0. Lấy danh sách cấp duyệt", table) == "| 11 | 6.0. Lấy danh sách cấp duyệt | Hệ thống |"
     other = Source("Bảng", "| 20 | 4.1.4. Kiểm tra lần cuối | Hệ thống |")
     assert better_source("4.4. Kiểm tra lần cuối", [other, Source("Bảng", table)], 0) == 1
+
+
+def test_common_words_do_not_move_a_correct_citation():
+    scope = Source("Phạm vi", "Áp dụng cho hồ sơ vay mới tại quầy.")
+    row = "| 1 | Kiểm tra trùng | " + "Hệ thống tìm các hồ sơ của khách hàng có áp dụng cho sản phẩm vay và là hồ sơ mới. " * 3 + "|"
+    assert better_source("Quy trình này áp dụng cho các hồ sơ vay mới của khách hàng tại chi nhánh", [scope, Source("Bảng", row)], 0) == 0
+
+
+def test_step_is_cited_from_its_own_long_row():
+    detail = " ".join(f"điều kiện {w}" for w in "một hai ba bốn năm sáu bảy tám chín mười đỏ xanh vàng tím nâu đen trắng cam hồng xám".split())
+    table = f"""| STT | Bước | Mô tả |
+| 3 | 3.0. Lấy hạn mức tạm tính | {detail} |
+| 4 | 4.0. Lấy hạn mức cuối | Ngắn |"""
+    sources = [Source("Phạm vi", "Sửa bước 3.0. Lấy hạn mức tạm tính"), Source("Khác", "| 9 | Đóng hồ sơ | |"), Source("Bảng", table)]
+    assert closest_passage("3. 3.0. Lấy hạn mức tạm tính", table).startswith("| 3 |")
+    assert better_source("3. 3.0. Lấy hạn mức tạm tính", sources, 1) == 2  # hàng của bước, không phải câu chỉ nhắc tên bước
+    assert better_source("18. Lấy hạn mức cuối", sources, 1) == 2
